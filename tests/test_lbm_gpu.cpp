@@ -268,6 +268,76 @@ void runSmallCircleRippleCheck(const wt::VulkanContext& ctx) {
               << "  wakeCheckerAvg=" << (wakeChecker / std::max(wakeCount, 1)) << "\n";
 }
 
+void runNozzleExitCase(const wt::VulkanContext& ctx) {
+    const uint32_t W = 512, H = 256;
+    wt::SdfGrid grid(W, H);
+    // Converging top & bottom nozzle walls sealing at y=0 and y=H-1 with a throat
+    grid.applyStroke({160.0f, 0.0f},   {220.0f, 95.0f},  10.0f, false);
+    grid.applyStroke({220.0f, 95.0f},  {290.0f, 95.0f},  10.0f, false);
+    grid.applyStroke({160.0f, 255.0f}, {220.0f, 160.0f}, 10.0f, false);
+    grid.applyStroke({220.0f, 160.0f}, {290.0f, 160.0f}, 10.0f, false);
+
+    wt::LbmSolver solver(ctx, W, H);
+    solver.uploadGeometry(grid);
+
+    wt::SimulationSettings settings;
+    settings.setSpeedMetersPerSecond(50.0f);
+    settings.reynoldsNumber = 2000.0f;
+    settings.substepsPerFrame = 20;
+    const float refLen = grid.estimateReferenceLength();
+    solver.resetFlow(settings, refLen, true);
+
+    for (int f = 0; f < 100; ++f) {
+        VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+        solver.recordStep(cmd, 0, settings, refLen);
+        ctx.endSingleTimeCommands(cmd);
+    }
+
+    std::vector<float> pops;
+    solver.readbackPopulations(pops);
+    FlowStats st = analyzePopulations(pops, grid);
+    std::cout << "\n=== Converging Nozzle Exit (512x256, 2000 steps) ===\n"
+              << "  rho=[" << st.minRho << "," << st.maxRho << "] max|u|=" << st.maxSpeed
+              << " NaNs=" << st.nanCount << "\n";
+    assert(st.nanCount == 0);
+
+    // Clear domain without resetting flow and check exit washout after 3000 steps
+    grid.clear();
+    solver.uploadGeometry(grid);
+    constexpr int cx[9] = {0, 1, 0, -1, 0, 1, -1, -1, 1};
+    constexpr int cy[9] = {0, 0, 1, 0, -1, 1, 1, -1, -1};
+    const uint32_t n = W * H;
+    for (int f = 0; f < 150; ++f) {
+        VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+        solver.recordStep(cmd, 0, settings, 100.0f);
+        ctx.endSingleTimeCommands(cmd);
+        if (f == 0 || f == 30 || f == 60 || f == 100 || f == 149) {
+            solver.readbackPopulations(pops);
+            float maxExitDev = 0.0f, maxExitRhoDev = 0.0f;
+            int ex = -1, ey = -1, rx = -1, ry = -1;
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = W - 120; x < W; ++x) {
+                    const uint32_t idx = y * W + x;
+                    float r = 0.0f, jx = 0.0f, jy = 0.0f;
+                    for (int i = 0; i < 9; ++i) {
+                        float fi = pops[static_cast<size_t>(i) * n + idx];
+                        r += fi;
+                        jx += cx[i] * fi;
+                        jy += cy[i] * fi;
+                    }
+                    float ux = jx / std::max(r, 1e-4f);
+                    float uy = jy / std::max(r, 1e-4f);
+                    float dev = std::hypot(ux - settings.inletUx, uy);
+                    if (dev > maxExitDev) { maxExitDev = dev; ex = x; ey = y; }
+                    if (std::abs(r - 1.0f) > maxExitRhoDev) { maxExitRhoDev = std::abs(r - 1.0f); rx = x; ry = y; }
+                }
+            }
+            std::cout << "  Clear frame=" << f << " maxExitDev=" << maxExitDev << "@(" << ex << "," << ey << ")"
+                      << " maxExitRhoDev=" << maxExitRhoDev << "@(" << rx << "," << ry << ")\n";
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -292,6 +362,7 @@ int main() {
         runCase(ctx, "Max Speed u0=0.22 AoA=12", "2412", 12.0f, 0.22f, 50000.0f, 150, 20);
         runCircleCase(ctx);
         runSmallCircleRippleCheck(ctx);
+        runNozzleExitCase(ctx);
     }
 
     glfwDestroyWindow(win);

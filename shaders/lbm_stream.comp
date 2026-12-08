@@ -117,14 +117,28 @@ void main() {
         fNew[8] = fNew[6] + halfDiff24 + (1.0 / 6.0) * rhoIn * uIn;
     }
 
-    // Right Boundary (x == Nx - 1): Convective outflow
+    // Right Boundary (x == Nx - 1): Zero-gradient outflow with backflow suction guard
     if (x == Nx - 1 && Nx >= 2) {
         uint leftIdx = uint(y) * pc.width + uint(Nx - 2);
-        float uc = max(pc.inletUx, 0.01);
-        float invDenom = 1.0 / (1.0 + uc);
-        fNew[3] = (fPrev[3] + uc * fStarIn[3u * cellCount + leftIdx]) * invDenom;
-        fNew[6] = (fPrev[6] + uc * fStarIn[6u * cellCount + leftIdx]) * invDenom;
-        fNew[7] = (fPrev[7] + uc * fStarIn[7u * cellCount + leftIdx]) * invDenom;
+        float rhoL = 0.0;
+        vec2 jL = vec2(0.0);
+        for (int i = 0; i < 9; ++i) {
+            float fi = fStarIn[uint(i) * cellCount + leftIdx];
+            rhoL += fi;
+            jL += vec2(C[i]) * fi;
+        }
+        vec2 uL = jL / max(rhoL, 1e-4);
+        if (uL.x >= 0.0) {
+            fNew[3] = fStarIn[3u * cellCount + leftIdx];
+            fNew[6] = fStarIn[6u * cellCount + leftIdx];
+            fNew[7] = fStarIn[7u * cellCount + leftIdx];
+        } else {
+            float feqOut[9];
+            computeEquilibrium(1.0, vec2(0.0, clamp(uL.y, -0.25, 0.25)), feqOut);
+            fNew[3] = feqOut[3];
+            fNew[6] = feqOut[6];
+            fNew[7] = feqOut[7];
+        }
     }
 
     for (int i = 0; i < 9; ++i) {

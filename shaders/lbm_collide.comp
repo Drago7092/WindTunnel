@@ -93,10 +93,10 @@ void main() {
     float sEps = pc.sEps;
     float sGhost = pc.sGhost;
 
-    // Outlet sponge (right 28 cells)
+    // Outlet sponge (right 20 cells)
     float spongeOut = 0.0;
-    if (pc.width > 64u && x >= pc.width - 28u) {
-        float t = float(x - (pc.width - 28u)) / 28.0;
+    if (pc.width > 64u && x >= pc.width - 20u) {
+        float t = float(x - (pc.width - 20u)) / 20.0;
         spongeOut = t * t * (3.0 - 2.0 * t);
     }
     // Inlet & top/bottom smooth acoustic absorbing layer (16 cells)
@@ -113,13 +113,13 @@ void main() {
     }
 
     float spongeAcoustic = max(spongeOut, spongeWall);
-    sBulk = mix(sBulk, 0.60, spongeAcoustic * 0.85);
-    sEps  = mix(sEps,  0.60, spongeAcoustic * 0.85);
-    sNu   = mix(sNu,   1.0,  spongeOut * 0.85);
+    sBulk = mix(sBulk, 0.65, spongeAcoustic * 0.85);
+    sEps  = mix(sEps,  0.65, spongeAcoustic * 0.85);
+    sNu   = mix(sNu,   1.45, spongeOut * 0.65);
 
-    // Gentle smooth non-reflecting pressure damping in outer border sponge
+    // Gentle smooth non-reflecting pressure damping in outer border sponge (preserve shear velocity)
     if (spongeAcoustic > 0.0) {
-        float damp = spongeOut * 0.06 + spongeWall * 0.03;
+        float damp = spongeOut * 0.02 + spongeWall * 0.03;
         rho = mix(rho, 1.0, damp);
         jy = mix(jy, 0.0, spongeWall * 0.03);
         j2 = jx * jx + jy * jy;

@@ -86,9 +86,8 @@ void SdfGrid::clear() {
     pendingRefill_ = pendingRefill_ || hadSolid;
 }
 
-bool SdfGrid::isWallProtected(int x, int y) const {
-    return x <= 2 || x >= static_cast<int>(width_) - 3 ||
-           y <= 1 || y >= static_cast<int>(height_) - 2;
+bool SdfGrid::isWallProtected(int x, int /*y*/) const {
+    return x <= 2 || x >= static_cast<int>(width_) - 3;
 }
 
 void SdfGrid::enforceTunnelMargin(int x, int y) {

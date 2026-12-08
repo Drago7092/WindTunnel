@@ -59,6 +59,8 @@ private:
     UIState uiState_{};
     SimulationSettings simSettings_{};
     float activeRefLength_ = 160.0f;
+    glm::vec2 smoothedForce_{0.0f};
+    bool hasSmoothedForce_ = false;
 
     bool isDrawing_ = false;
     glm::vec2 prevGridPos_{0.0f};

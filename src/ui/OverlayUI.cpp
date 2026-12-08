@@ -69,11 +69,15 @@ void OverlayUI::pushTelemetry(const TelemetrySnapshot& sample) {
     if (clHistory_.size() >= kHistorySize) {
         clHistory_.pop_front();
         cdHistory_.pop_front();
+        clRawHistory_.pop_front();
+        cdRawHistory_.pop_front();
         ldHistory_.pop_front();
         xAxis_.pop_front();
     }
     clHistory_.push_back(sample.cl);
     cdHistory_.push_back(sample.cd);
+    clRawHistory_.push_back(sample.clRaw);
+    cdRawHistory_.push_back(sample.cdRaw);
     ldHistory_.push_back(sample.lOverD);
     xAxis_.push_back(static_cast<float>(sampleCounter_++));
 }
@@ -81,6 +85,8 @@ void OverlayUI::pushTelemetry(const TelemetrySnapshot& sample) {
 void OverlayUI::clearTelemetry() {
     clHistory_.clear();
     cdHistory_.clear();
+    clRawHistory_.clear();
+    cdRawHistory_.clear();
     ldHistory_.clear();
     xAxis_.clear();
     sampleCounter_ = 0;
@@ -105,7 +111,7 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
 
     if (ImGui::CollapsingHeader("NACA Airfoil Generator", ImGuiTreeNodeFlags_DefaultOpen)) {
         bool modified = false;
-        ImGui::InputText("NACA Code", uiState.nacaCode, sizeof(uiState.nacaCode));
+        modified |= ImGui::InputText("NACA Code", uiState.nacaCode, sizeof(uiState.nacaCode));
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("4-digit (e.g. 0012, 2412, 4415) or 5-digit (e.g. 23015, 23112)");
         }
@@ -113,10 +119,8 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
         modified |= ImGui::SliderFloat("Chord (% W)", &uiState.chordRatio, 0.05f, 0.40f, "%.2f");
         modified |= ImGui::SliderFloat("Center X", &uiState.centerXRatio, 0.15f, 0.60f, "%.2f");
         modified |= ImGui::SliderFloat("Center Y", &uiState.centerYRatio, 0.20f, 0.80f, "%.2f");
-        ImGui::Checkbox("Live Update on Drag", &uiState.liveAirfoilUpdate);
 
-        if (ImGui::Button("Place / Update Airfoil", ImVec2(-1.0f, 0.0f)) ||
-            (uiState.liveAirfoilUpdate && modified)) {
+        if (modified) {
             actions.placeAirfoil = true;
         }
         if (!uiState.airfoilError.empty()) {
@@ -146,10 +150,21 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
             actions.resetFlow = true;
         }
 
-        ImGui::SliderFloat("Inlet u0", &simSettings.inletUx, 0.02f, 0.16f, "%.3f");
+        float speedMps = simSettings.speedMetersPerSecond();
+        constexpr float minMps = SimulationSettings::kMinInletUx * SimulationSettings::kSqrt3 * SimulationSettings::kSpeedOfSoundMps;
+        constexpr float maxMps = SimulationSettings::kMaxInletUx * SimulationSettings::kSqrt3 * SimulationSettings::kSpeedOfSoundMps;
+        if (ImGui::SliderFloat("Inlet Speed", &speedMps, minMps, maxMps, "%.1f m/s")) {
+            simSettings.setSpeedMetersPerSecond(speedMps);
+        }
+        ImGui::SliderFloat("Lattice u0", &simSettings.inletUx,
+                           SimulationSettings::kMinInletUx, SimulationSettings::kMaxInletUx, "%.3f");
         ImGui::SliderFloat("Reynolds Re", &simSettings.reynoldsNumber, 100.0f, 200000.0f, "%.0f",
                            ImGuiSliderFlags_Logarithmic);
         ImGui::SliderInt("Sub-steps / Frame", &simSettings.substepsPerFrame, 10, 50);
+        ImGui::SliderFloat("Force Smoothing", &simSettings.forceEmaAlpha, 0.02f, 1.0f, "%.2f");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("EMA filter alpha on CL/CD (lower = smoother, 1.0 = unsmoothed raw)");
+        }
 
         constexpr std::array<const char*, 4> kPresets = {
             "512 x 256",
@@ -187,19 +202,24 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
     ImGui::Text("CD:   %+.4f", current.cd); ImGui::SameLine(265.0f);
     ImGui::Text("L/D: %+.2f", current.lOverD);
 
-    ImGui::Text("Mach: %.3f", current.mach); ImGui::SameLine(140.0f);
-    ImGui::Text("FPS: %.1f", current.fps); ImGui::SameLine(265.0f);
-    ImGui::Text("MLUPS: %.1f", current.mlups);
+    ImGui::Text("Speed: %.1f m/s", current.speedMps); ImGui::SameLine(140.0f);
+    ImGui::Text("Ma: %.3f", current.mach); ImGui::SameLine(265.0f);
+    ImGui::Text("FPS: %.0f", current.fps);
+
+    ImGui::TextDisabled("MLUPS: %.1f  |  Step: %llu",
+                        current.mlups, static_cast<unsigned long long>(current.totalSteps));
 
     if (ImGui::Button("Clear Plots")) {
         actions.resetTelemetry = true;
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("Step: %llu", static_cast<unsigned long long>(current.totalSteps));
+    ImGui::Checkbox("Show Raw Signal", &uiState.showRawForces);
 
     std::vector<float> xs(xAxis_.begin(), xAxis_.end());
     std::vector<float> cls(clHistory_.begin(), clHistory_.end());
     std::vector<float> cds(cdHistory_.begin(), cdHistory_.end());
+    std::vector<float> clRaw(clRawHistory_.begin(), clRawHistory_.end());
+    std::vector<float> cdRaw(cdRawHistory_.begin(), cdRawHistory_.end());
     std::vector<float> lds(ldHistory_.begin(), ldHistory_.end());
 
     const double xMin = xs.empty() ? 0.0 : static_cast<double>(xs.front());
@@ -209,6 +229,12 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
         ImPlot::SetupAxes("Frame", "Coeff", ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
         ImPlot::SetupAxisLimits(ImAxis_X1, xMin, xMax, ImPlotCond_Always);
         if (!xs.empty()) {
+            if (uiState.showRawForces) {
+                ImPlot::SetNextLineStyle(ImVec4(0.35f, 0.70f, 1.0f, 0.30f), 1.0f);
+                ImPlot::PlotLine("CL (raw)", xs.data(), clRaw.data(), static_cast<int>(xs.size()));
+                ImPlot::SetNextLineStyle(ImVec4(1.0f, 0.55f, 0.30f, 0.30f), 1.0f);
+                ImPlot::PlotLine("CD (raw)", xs.data(), cdRaw.data(), static_cast<int>(xs.size()));
+            }
             ImPlot::PlotLine("CL", xs.data(), cls.data(), static_cast<int>(xs.size()));
             ImPlot::PlotLine("CD", xs.data(), cds.data(), static_cast<int>(xs.size()));
         }

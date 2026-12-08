@@ -22,7 +22,7 @@ Real-time 2D GPU aerodynamics wind tunnel simulator written in **C++20** and **V
 - **C++20 compiler** (MSVC 2022, Clang 15+, or GCC 12+)
 - **CMake 3.24+**
 - **Vulkan SDK 1.3+** (providing Vulkan headers, loader, and `glslc`)
-- Internet access on initial CMake configure (for `FetchContent`: GLFW 3.4, GLM 1.0.1, Dear ImGui v1.91.8, ImPlot v0.16)
+- Internet access on initial CMake configure (for `FetchContent`: GLFW 3.4, GLM 1.0.1, Dear ImGui v1.90.9, ImPlot v0.16)
 
 ## Build & Run
 
@@ -55,3 +55,7 @@ Run the simulator:
 - `src/render/` — Full-screen Vulkan visualization pipeline and colormaps
 - `src/ui/` — Dear ImGui & ImPlot controls and live aerodynamic telemetry
 - `shaders/` — GLSL 450 compute and graphics shaders compiled to SPIR-V via `glslc`
+
+## Disclosure
+
+This project was created with the assistance of AI.

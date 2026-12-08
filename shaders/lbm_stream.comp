@@ -106,8 +106,7 @@ void main() {
 
     // Left Boundary (x == 0): Zou-He velocity inlet u = (u_in, 0)
     if (x == 0) {
-        float ramp = clamp(float(pc.stepCount + 1u) / 200.0, 0.05, 1.0);
-        float uIn = pc.inletUx * ramp;
+        float uIn = pc.inletUx;
         float rhoIn = (fNew[0] + fNew[2] + fNew[4] + 2.0 * (fNew[3] + fNew[6] + fNew[7])) / max(1.0 - uIn, 0.1);
         float halfDiff24 = 0.5 * (fNew[2] - fNew[4]);
         fNew[1] = fNew[3] + (2.0 / 3.0) * rhoIn * uIn;

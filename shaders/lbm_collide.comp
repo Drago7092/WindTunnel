@@ -62,13 +62,26 @@ void main() {
     meq[7] = (jx * jx - jy * jy) * invRho;
     meq[8] = (jx * jy) * invRho;
 
+    // Outlet sponge damping layer to prevent acoustic & vortex reflections
+    float sNu = pc.sNu;
+    float sBulk = pc.sBulk;
+    float sEps = pc.sEps;
+    const uint spongeWidth = 24u;
+    if (pc.width > spongeWidth * 2u && x >= pc.width - spongeWidth) {
+        float t = float(x - (pc.width - spongeWidth)) / float(spongeWidth);
+        float w = t * t;
+        sNu = mix(sNu, 1.0, w * 0.85);
+        sBulk = mix(sBulk, 1.2, w);
+        sEps = mix(sEps, 1.0, w);
+    }
+
     // Relaxation rates S = diag(0, s_e, s_eps, 0, s_q, 0, s_q, s_nu, s_nu)
-    m[1] -= pc.sBulk  * (m[1] - meq[1]);
-    m[2] -= pc.sEps   * (m[2] - meq[2]);
+    m[1] -= sBulk     * (m[1] - meq[1]);
+    m[2] -= sEps      * (m[2] - meq[2]);
     m[4] -= pc.sGhost * (m[4] - meq[4]);
     m[6] -= pc.sGhost * (m[6] - meq[6]);
-    m[7] -= pc.sNu    * (m[7] - meq[7]);
-    m[8] -= pc.sNu    * (m[8] - meq[8]);
+    m[7] -= sNu       * (m[7] - meq[7]);
+    m[8] -= sNu       * (m[8] - meq[8]);
 
     float fStar[9];
     toPopulations(m, fStar);

@@ -14,14 +14,16 @@ struct GLFWwindow;
 namespace wt {
 
 struct UIState {
-    // NACA Airfoil Generator
+    // NACA Airfoil Generator (live updates always active)
     char nacaCode[16] = "2412";
     float aoaDegrees = 6.0f;
     float chordRatio = 0.18f; // Fraction of grid width
     float centerXRatio = 0.28f;
     float centerYRatio = 0.50f;
-    bool liveAirfoilUpdate = false;
     std::string airfoilError;
+
+    // Telemetry Display
+    bool showRawForces = false;
 
     // Draw Tools
     DrawToolMode drawMode = DrawToolMode::None;
@@ -42,7 +44,10 @@ struct UIActions {
 struct TelemetrySnapshot {
     float cl = 0.0f;
     float cd = 0.0f;
+    float clRaw = 0.0f;
+    float cdRaw = 0.0f;
     float lOverD = 0.0f;
+    float speedMps = 0.0f;
     float mach = 0.0f;
     float nu = 0.0f;
     float tauNu = 0.5f;
@@ -74,6 +79,8 @@ private:
     const VulkanContext& ctx_;
     std::deque<float> clHistory_;
     std::deque<float> cdHistory_;
+    std::deque<float> clRawHistory_;
+    std::deque<float> cdRawHistory_;
     std::deque<float> ldHistory_;
     std::deque<float> xAxis_;
     uint64_t sampleCounter_ = 0;

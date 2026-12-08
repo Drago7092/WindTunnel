@@ -398,8 +398,8 @@ void LbmSolver::resetFlow(const SimulationSettings& settings, float refLength, b
     pc.height = height_;
     pc.inletUx = settings.inletUx;
     pc.sNu = sNu;
-    pc.sBulk = 1.4f;
-    pc.sEps = 1.2f;
+    pc.sBulk = 1.63f;
+    pc.sEps = 1.14f;
     pc.sGhost = sGhost;
     pc.stepCount = 0;
     pc.smokeDt = settings.smokeDt;
@@ -430,8 +430,8 @@ void LbmSolver::recordStep(VkCommandBuffer cmd, uint32_t frameIndex,
     pc.height = height_;
     pc.inletUx = settings.inletUx;
     pc.sNu = sNu;
-    pc.sBulk = 1.4f;
-    pc.sEps = 1.2f;
+    pc.sBulk = 1.63f;
+    pc.sEps = 1.14f;
     pc.sGhost = sGhost;
     pc.stepCount = stepCount_;
     pc.smokeDt = settings.smokeDt;

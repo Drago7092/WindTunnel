@@ -243,16 +243,32 @@ void Application::run() {
         }
 
         // Read back completed aerodynamic force from this frame-in-flight slot
-        const glm::vec2 force = solver_->readForceForFrame(currentFrame_);
+        const glm::vec2 rawForce = solver_->readForceForFrame(currentFrame_);
+        if (!simSettings_.paused && solver_->totalSteps() > 0 &&
+            (hasSmoothedForce_ || rawForce.x != 0.0f || rawForce.y != 0.0f)) {
+            if (!hasSmoothedForce_) {
+                smoothedForce_ = rawForce;
+                hasSmoothedForce_ = true;
+            } else {
+                const float alpha = std::clamp(simSettings_.forceEmaAlpha, 0.01f, 1.0f);
+                smoothedForce_ = alpha * rawForce + (1.0f - alpha) * smoothedForce_;
+            }
+        }
+
         const float qDyn = 0.5f * 1.0f * simSettings_.inletUx * simSettings_.inletUx * std::max(activeRefLength_, 1.0f);
-        const float cd = force.x / std::max(qDyn, 1e-7f);
-        const float cl = force.y / std::max(qDyn, 1e-7f);
+        const float cdRaw = rawForce.x / std::max(qDyn, 1e-7f);
+        const float clRaw = rawForce.y / std::max(qDyn, 1e-7f);
+        const float cd = smoothedForce_.x / std::max(qDyn, 1e-7f);
+        const float cl = smoothedForce_.y / std::max(qDyn, 1e-7f);
         const float lOverD = (std::abs(cd) > 1e-5f) ? (cl / cd) : 0.0f;
 
         TelemetrySnapshot telemetry;
         telemetry.cl = cl;
         telemetry.cd = cd;
+        telemetry.clRaw = clRaw;
+        telemetry.cdRaw = cdRaw;
         telemetry.lOverD = lOverD;
+        telemetry.speedMps = simSettings_.speedMetersPerSecond();
         telemetry.mach = simSettings_.inletUx * std::sqrt(3.0f);
         telemetry.nu = simSettings_.computeViscosity(activeRefLength_);
         telemetry.tauNu = simSettings_.computeTauNu(activeRefLength_);
@@ -279,6 +295,8 @@ void Application::run() {
             applyAirfoil();
             solver_->resizeGrid(newW, newH, *sdfGrid_, simSettings_, activeRefLength_);
             renderer_->updateSolverDescriptors(*solver_);
+            smoothedForce_ = {0.0f, 0.0f};
+            hasSmoothedForce_ = false;
             ui_->clearTelemetry();
         }
         if (actions.placeAirfoil) {
@@ -288,12 +306,17 @@ void Application::run() {
             sdfGrid_->clear();
             activeRefLength_ = 100.0f;
             solver_->uploadGeometry(*sdfGrid_);
+            smoothedForce_ = {0.0f, 0.0f};
+            hasSmoothedForce_ = false;
         }
         if (actions.resetFlow) {
             solver_->resetFlow(simSettings_, activeRefLength_, true);
+            smoothedForce_ = {0.0f, 0.0f};
+            hasSmoothedForce_ = false;
             ui_->clearTelemetry();
         }
         if (actions.resetTelemetry) {
+            smoothedForce_ = rawForce;
             ui_->clearTelemetry();
         }
 

@@ -1,0 +1,33 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+_deps/
+
+# Compiled binaries & shader bytecode
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.a
+*.pdb
+*.ilk
+*.exp
+*.obj
+*.o
+*.spv
+
+# IDE & Editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+CMakeUserPresets.json
+
+# OS files
+.DS_Store
+Thumbs.db

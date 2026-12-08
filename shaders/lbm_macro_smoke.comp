@@ -1,0 +1,118 @@
+#version 450
+#include "lbm_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    float inletUx;
+    float sNu;
+    float sBulk;
+    float sEps;
+    float sGhost;
+    uint stepCount;
+    float smokeDt;
+    uint clearSmoke;
+} pc;
+
+layout(std430, binding = 0) readonly buffer PopBuf { float fBuf[]; };
+layout(std430, binding = 1) readonly buffer SolidMaskBuf { uint solidMask[]; };
+layout(rgba32f, binding = 2) writeonly uniform image2D macroImg;
+layout(binding = 3) uniform sampler2D smokeRead;
+layout(r32f, binding = 4) writeonly uniform image2D smokeWrite;
+
+shared vec2 sVel[18][18];
+
+vec2 computeCellVelocity(int x, int y, uint cellCount) {
+    int cx = clamp(x, 0, int(pc.width) - 1);
+    int cy = clamp(y, 0, int(pc.height) - 1);
+    uint idx = uint(cy) * pc.width + uint(cx);
+    if (solidMask[idx] == 1u) {
+        return vec2(0.0);
+    }
+    float rho = 0.0;
+    vec2 j = vec2(0.0);
+    for (int i = 0; i < 9; ++i) {
+        float fi = fBuf[uint(i) * cellCount + idx];
+        rho += fi;
+        j += vec2(C[i]) * fi;
+    }
+    return j / max(rho, 1e-4);
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int lx = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) + 1;
+    uint cellCount = pc.width * pc.height;
+
+    bool inBounds = (x < int(pc.width) && y < int(pc.height));
+
+    float rho = 1.0;
+    vec2 u = vec2(0.0);
+    bool isSolid = false;
+
+    if (inBounds) {
+        uint idx = uint(y) * pc.width + uint(x);
+        isSolid = (solidMask[idx] == 1u);
+        if (!isSolid) {
+            rho = 0.0;
+            vec2 j = vec2(0.0);
+            for (int i = 0; i < 9; ++i) {
+                float fi = fBuf[uint(i) * cellCount + idx];
+                rho += fi;
+                j += vec2(C[i]) * fi;
+            }
+            u = j / max(rho, 1e-4);
+        }
+    }
+    sVel[ly][lx] = u;
+
+    // Load 1-cell halo for central finite-difference vorticity
+    if (gl_LocalInvocationID.x == 0u) {
+        sVel[ly][0] = computeCellVelocity(x - 1, y, cellCount);
+    }
+    if (gl_LocalInvocationID.x == 15u || x == int(pc.width) - 1) {
+        sVel[ly][lx + 1] = computeCellVelocity(x + 1, y, cellCount);
+    }
+    if (gl_LocalInvocationID.y == 0u) {
+        sVel[0][lx] = computeCellVelocity(x, y - 1, cellCount);
+    }
+    if (gl_LocalInvocationID.y == 15u || y == int(pc.height) - 1) {
+        sVel[ly + 1][lx] = computeCellVelocity(x, y + 1, cellCount);
+    }
+
+    barrier();
+
+    if (!inBounds) {
+        return;
+    }
+
+    float curl = 0.0;
+    if (!isSolid) {
+        float duy_dx = 0.5 * (sVel[ly][lx + 1].y - sVel[ly][lx - 1].y);
+        float dux_dy = 0.5 * (sVel[ly + 1][lx].x - sVel[ly - 1][lx].x);
+        curl = duy_dx - dux_dy;
+    }
+
+    imageStore(macroImg, ivec2(x, y), vec4(u.x, u.y, rho - 1.0, curl));
+
+    // Passive scalar smoke advection (semi-Lagrangian backtrace)
+    float smoke = 0.0;
+    if (!isSolid) {
+        vec2 backPos = (vec2(float(x), float(y)) + 0.5 - u * pc.smokeDt) / vec2(float(pc.width), float(pc.height));
+        smoke = texture(smokeRead, clamp(backPos, vec2(0.0), vec2(1.0))).r * 0.9992;
+
+        // Smoke rake emitters near inlet
+        if (x >= 2 && x <= 5) {
+            float spacing = float(pc.height) / 18.0;
+            float phase = mod(float(y) + 0.5 * spacing, spacing);
+            float distToJet = abs(phase - 0.5 * spacing);
+            float jet = smoothstep(3.0, 1.0, distToJet);
+            smoke = max(smoke, jet);
+        }
+    }
+    imageStore(smokeWrite, ivec2(x, y), vec4(smoke, 0.0, 0.0, 1.0));
+}

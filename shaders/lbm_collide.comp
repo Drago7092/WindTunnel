@@ -1,0 +1,79 @@
+#version 450
+#include "lbm_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    float inletUx;
+    float sNu;
+    float sBulk;
+    float sEps;
+    float sGhost;
+    uint stepCount;
+    float smokeDt;
+    uint clearSmoke;
+} pc;
+
+layout(std430, binding = 0) readonly buffer PopIn { float fIn[]; };
+layout(std430, binding = 1) writeonly buffer PopOut { float fOut[]; };
+layout(std430, binding = 2) readonly buffer SolidMaskBuf { uint solidMask[]; };
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) {
+        return;
+    }
+
+    uint cellCount = pc.width * pc.height;
+    uint idx = y * pc.width + x;
+
+    if (solidMask[idx] == 1u) {
+        for (int i = 0; i < 9; ++i) {
+            fOut[uint(i) * cellCount + idx] = W[i];
+        }
+        return;
+    }
+
+    float f[9];
+    for (int i = 0; i < 9; ++i) {
+        f[i] = fIn[uint(i) * cellCount + idx];
+    }
+
+    float m[9];
+    toMoments(f, m);
+
+    float rho = max(m[0], 1e-4);
+    float jx = m[3];
+    float jy = m[5];
+    float j2 = jx * jx + jy * jy;
+    float invRho = 1.0 / rho;
+
+    float meq[9];
+    meq[0] = rho;
+    meq[1] = -2.0 * rho + 3.0 * j2 * invRho;
+    meq[2] =  rho - 3.0 * j2 * invRho;
+    meq[3] =  jx;
+    meq[4] = -jx;
+    meq[5] =  jy;
+    meq[6] = -jy;
+    meq[7] = (jx * jx - jy * jy) * invRho;
+    meq[8] = (jx * jy) * invRho;
+
+    // Relaxation rates S = diag(0, s_e, s_eps, 0, s_q, 0, s_q, s_nu, s_nu)
+    m[1] -= pc.sBulk  * (m[1] - meq[1]);
+    m[2] -= pc.sEps   * (m[2] - meq[2]);
+    m[4] -= pc.sGhost * (m[4] - meq[4]);
+    m[6] -= pc.sGhost * (m[6] - meq[6]);
+    m[7] -= pc.sNu    * (m[7] - meq[7]);
+    m[8] -= pc.sNu    * (m[8] - meq[8]);
+
+    float fStar[9];
+    toPopulations(m, fStar);
+
+    for (int i = 0; i < 9; ++i) {
+        fOut[uint(i) * cellCount + idx] = fStar[i];
+    }
+}

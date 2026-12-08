@@ -1,0 +1,69 @@
+#pragma once
+
+#include "geometry/SdfGrid.hpp"
+#include "render/TunnelRenderer.hpp"
+#include "sim/LbmSolver.hpp"
+#include "ui/OverlayUI.hpp"
+#include "vulkan/Swapchain.hpp"
+#include "vulkan/VulkanContext.hpp"
+
+#include <glm/vec2.hpp>
+#include <glm/vec4.hpp>
+#include <array>
+#include <memory>
+
+struct GLFWwindow;
+
+namespace wt {
+
+class Application {
+public:
+    Application();
+    ~Application();
+
+    Application(const Application&) = delete;
+    Application& operator=(const Application&) = delete;
+
+    void run();
+
+private:
+    struct FrameSync {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkSemaphore imageAvailable = VK_NULL_HANDLE;
+        VkSemaphore renderFinished = VK_NULL_HANDLE;
+        VkFence inFlight = VK_NULL_HANDLE;
+    };
+
+    void initSyncObjects();
+    void destroySyncObjects();
+    void recreateSwapchain();
+    void applyAirfoil();
+    void handleMouseDrawing(const glm::vec4& viewportRect);
+    glm::vec4 computeViewportRect(uint32_t winW, uint32_t winH) const;
+
+    static void framebufferResizeCallback(GLFWwindow* window, int width, int height);
+
+    GLFWwindow* window_ = nullptr;
+    bool framebufferResized_ = false;
+
+    std::unique_ptr<VulkanContext> ctx_;
+    std::unique_ptr<Swapchain> swapchain_;
+    std::unique_ptr<SdfGrid> sdfGrid_;
+    std::unique_ptr<LbmSolver> solver_;
+    std::unique_ptr<TunnelRenderer> renderer_;
+    std::unique_ptr<OverlayUI> ui_;
+
+    std::array<FrameSync, LbmSolver::kMaxFramesInFlight> frames_{};
+    uint32_t currentFrame_ = 0;
+
+    UIState uiState_{};
+    SimulationSettings simSettings_{};
+    float activeRefLength_ = 160.0f;
+
+    bool isDrawing_ = false;
+    glm::vec2 prevGridPos_{0.0f};
+    glm::vec2 currGridPos_{0.0f};
+    bool cursorInViewport_ = false;
+};
+
+} // namespace wt

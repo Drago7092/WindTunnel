@@ -1,0 +1,82 @@
+#pragma once
+
+#include "geometry/AirfoilGenerator.hpp"
+#include "sim/LbmParams.hpp"
+#include "vulkan/Swapchain.hpp"
+#include "vulkan/VulkanContext.hpp"
+
+#include <array>
+#include <deque>
+#include <string>
+
+struct GLFWwindow;
+
+namespace wt {
+
+struct UIState {
+    // NACA Airfoil Generator
+    char nacaCode[16] = "2412";
+    float aoaDegrees = 6.0f;
+    float chordRatio = 0.18f; // Fraction of grid width
+    float centerXRatio = 0.28f;
+    float centerYRatio = 0.50f;
+    bool liveAirfoilUpdate = false;
+    std::string airfoilError;
+
+    // Draw Tools
+    DrawToolMode drawMode = DrawToolMode::None;
+    float brushRadius = 10.0f;
+
+    // Grid Resolution
+    int gridPresetIndex = 1; // 0: 512x256, 1: 1024x512, 2: 1536x768, 3: 1920x1080
+};
+
+struct UIActions {
+    bool placeAirfoil = false;
+    bool clearDomain = false;
+    bool resetFlow = false;
+    bool resetTelemetry = false;
+    bool resizeGrid = false;
+};
+
+struct TelemetrySnapshot {
+    float cl = 0.0f;
+    float cd = 0.0f;
+    float lOverD = 0.0f;
+    float mach = 0.0f;
+    float nu = 0.0f;
+    float tauNu = 0.5f;
+    float fps = 0.0f;
+    float mlups = 0.0f;
+    uint64_t totalSteps = 0;
+};
+
+class OverlayUI {
+public:
+    static constexpr size_t kHistorySize = 360;
+
+    OverlayUI(GLFWwindow* window, const VulkanContext& context, const Swapchain& swapchain);
+    ~OverlayUI();
+
+    OverlayUI(const OverlayUI&) = delete;
+    OverlayUI& operator=(const OverlayUI&) = delete;
+
+    void pushTelemetry(const TelemetrySnapshot& sample);
+    void clearTelemetry();
+
+    UIActions draw(UIState& uiState, SimulationSettings& simSettings,
+                   const TelemetrySnapshot& current, uint32_t gridW, uint32_t gridH);
+    void render(VkCommandBuffer cmd);
+
+    bool wantsMouseCapture() const;
+
+private:
+    const VulkanContext& ctx_;
+    std::deque<float> clHistory_;
+    std::deque<float> cdHistory_;
+    std::deque<float> ldHistory_;
+    std::deque<float> xAxis_;
+    uint64_t sampleCounter_ = 0;
+};
+
+} // namespace wt

@@ -1,0 +1,52 @@
+#version 450
+#include "lbm_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    float inletUx;
+    float sNu;
+    float sBulk;
+    float sEps;
+    float sGhost;
+    uint stepCount;
+    float smokeDt;
+    uint clearSmoke;
+} pc;
+
+layout(std430, binding = 0) writeonly buffer PopBufA { float fA[]; };
+layout(std430, binding = 1) writeonly buffer PopBufB { float fB[]; };
+layout(std430, binding = 2) readonly buffer SolidMaskBuf { uint solidMask[]; };
+layout(rgba32f, binding = 3) writeonly uniform image2D macroImg;
+layout(r32f, binding = 4) writeonly uniform image2D smokeImg0;
+layout(r32f, binding = 5) writeonly uniform image2D smokeImg1;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) {
+        return;
+    }
+
+    uint cellCount = pc.width * pc.height;
+    uint idx = y * pc.width + x;
+    bool isSolid = (solidMask[idx] == 1u);
+
+    float feq[9];
+    vec2 u = isSolid ? vec2(0.0) : vec2(pc.inletUx, 0.0);
+    computeEquilibrium(1.0, u, feq);
+
+    for (int i = 0; i < 9; ++i) {
+        uint offset = uint(i) * cellCount + idx;
+        fA[offset] = feq[i];
+        fB[offset] = feq[i];
+    }
+
+    imageStore(macroImg, ivec2(x, y), vec4(u.x, u.y, 0.0, 0.0));
+    if (pc.clearSmoke != 0u) {
+        imageStore(smokeImg0, ivec2(x, y), vec4(0.0));
+        imageStore(smokeImg1, ivec2(x, y), vec4(0.0));
+    }
+}

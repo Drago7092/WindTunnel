@@ -1,0 +1,64 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+
+namespace wt {
+
+enum class VisualizationMode : uint32_t {
+    VelocityMagnitude = 0,
+    Vorticity = 1,
+    Pressure = 2,
+    SmokeTracers = 3
+};
+
+enum class DrawToolMode : uint32_t {
+    None = 0,
+    Brush = 1,
+    Eraser = 2
+};
+
+struct SimulationSettings {
+    float inletUx = 0.08f;          // Lattice inlet velocity (Ma = sqrt(3) * u0)
+    float reynoldsNumber = 2000.0f; // Re = u0 * L_ref / nu
+    int substepsPerFrame = 20;      // LBM iterations per rendered frame (10..50)
+    bool paused = false;
+
+    VisualizationMode visMode = VisualizationMode::VelocityMagnitude;
+    float colorScale = 1.6f;
+    float smokeDt = 14.0f;
+
+    float computeViscosity(float refLength) const {
+        return (inletUx * std::max(refLength, 1.0f)) / std::max(reynoldsNumber, 1.0f);
+    }
+
+    float computeTauNu(float refLength) const {
+        return 3.0f * computeViscosity(refLength) + 0.5f;
+    }
+
+    float computeSNu(float refLength) const {
+        const float tau = std::max(computeTauNu(refLength), 0.5005f);
+        return std::min(1.0f / tau, 1.998f);
+    }
+};
+
+struct LbmPushConstants {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    float inletUx = 0.08f;
+    float sNu = 1.9f;
+    float sBulk = 1.4f;
+    float sEps = 1.2f;
+    float sGhost = 1.2f;
+    uint32_t stepCount = 0;
+    float smokeDt = 14.0f;
+    uint32_t clearSmoke = 1;
+};
+
+struct ReducePushConstants {
+    uint32_t count = 0;
+    uint32_t passMode = 0;
+    uint32_t accumulate = 0;
+};
+
+} // namespace wt

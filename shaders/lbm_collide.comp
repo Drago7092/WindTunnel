@@ -93,47 +93,42 @@ void main() {
     float sEps = pc.sEps;
     float sGhost = pc.sGhost;
 
-    // Outlet sponge (right 24 cells)
+    // Outlet sponge (right 28 cells)
     float spongeOut = 0.0;
-    if (pc.width > 64u && x >= pc.width - 24u) {
-        float t = float(x - (pc.width - 24u)) / 24.0;
-        spongeOut = t * t;
+    if (pc.width > 64u && x >= pc.width - 28u) {
+        float t = float(x - (pc.width - 28u)) / 28.0;
+        spongeOut = t * t * (3.0 - 2.0 * t);
     }
-    // Inlet & top/bottom Rayleigh acoustic absorbing layer (12 cells)
+    // Inlet & top/bottom smooth acoustic absorbing layer (16 cells)
     float spongeWall = 0.0;
     if (pc.height > 48u) {
-        float dyBot = (y < 12u) ? float(12u - y) / 12.0 : 0.0;
-        float dyTop = (y >= pc.height - 12u) ? float(y - (pc.height - 12u) + 1u) / 12.0 : 0.0;
-        spongeWall = max(spongeWall, max(dyBot * dyBot, dyTop * dyTop));
+        float tBot = (y < 16u) ? float(16u - y) / 16.0 : 0.0;
+        float tTop = (y >= pc.height - 16u) ? float(y - (pc.height - 16u) + 1u) / 16.0 : 0.0;
+        float tw = max(tBot, tTop);
+        spongeWall = max(spongeWall, tw * tw * (3.0 - 2.0 * tw));
     }
-    if (pc.width > 48u && x > 0u && x < 12u) {
-        float dxIn = float(12u - x) / 12.0;
-        spongeWall = max(spongeWall, dxIn * dxIn);
+    if (pc.width > 48u && x > 0u && x < 16u) {
+        float tx = float(16u - x) / 16.0;
+        spongeWall = max(spongeWall, tx * tx * (3.0 - 2.0 * tx));
     }
 
     float spongeAcoustic = max(spongeOut, spongeWall);
-    sBulk = mix(sBulk, 0.55, spongeAcoustic * 0.90);
-    sEps  = mix(sEps,  0.55, spongeAcoustic * 0.90);
+    sBulk = mix(sBulk, 0.60, spongeAcoustic * 0.85);
+    sEps  = mix(sEps,  0.60, spongeAcoustic * 0.85);
     sNu   = mix(sNu,   1.0,  spongeOut * 0.85);
 
-    // Gentle non-reflecting pressure & transverse-velocity damping in outer border sponge
+    // Gentle smooth non-reflecting pressure damping in outer border sponge
     if (spongeAcoustic > 0.0) {
-        float damp = spongeAcoustic * 0.08;
+        float damp = spongeOut * 0.06 + spongeWall * 0.03;
         rho = mix(rho, 1.0, damp);
-        jy = mix(jy, 0.0, spongeWall * 0.06);
-        if (spongeOut > 0.0) {
-            jx = mix(jx, rho * pc.inletUx, spongeOut * 0.02);
-        }
+        jy = mix(jy, 0.0, spongeWall * 0.03);
         j2 = jx * jx + jy * jy;
         invRho = 1.0 / rho;
         m[0] = rho;
-        m[3] = jx;
         m[5] = jy;
         meq[0] = rho;
         meq[1] = -2.0 * rho + 3.0 * j2 * invRho;
         meq[2] =  rho - 3.0 * j2 * invRho;
-        meq[3] =  jx;
-        meq[4] = -jx;
         meq[5] =  jy;
         meq[6] = -jy;
         meq[7] = (jx * jx - jy * jy) * invRho;

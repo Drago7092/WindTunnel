@@ -2,6 +2,8 @@
 
 Real-time 2D GPU aerodynamics wind tunnel simulator written in **C++20** and **Vulkan** (compute + graphics), featuring a **D2Q9 Multiple-Relaxation-Time (MRT) Lattice Boltzmann Method** solver with **second-order Bouzidi curved boundaries**, GPU **Momentum Exchange Method (MEM)** aerodynamic force reduction, analytical **NACA 4-digit & 5-digit** airfoil generation, interactive brush/eraser SDF editing, and live **Dear ImGui + ImPlot** telemetry.
 
+![Vulkan 2D Aerodynamics Wind Tunnel](docs/screenshot.jpg)
+
 ## Features
 
 - **Physics Solver (`shaders/lbm_*.comp`)**

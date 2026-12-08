@@ -164,7 +164,8 @@ void LbmSolver::createPipelines() {
     refillPass_ = createComputePass("lbm_refill.comp", {
         makeBinding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         makeBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        makeBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        makeBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+        makeBinding(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
     }, lbmPcSize);
 
     for (uint32_t i = 0; i < 2; ++i) {
@@ -350,6 +351,17 @@ void LbmSolver::updateDescriptorSets() {
     addBuffer(refillPass_.set, 0, popBufA_);
     addBuffer(refillPass_.set, 1, popBufB_);
     addBuffer(refillPass_.set, 2, solidMaskBuf_);
+    {
+        imgInfos.push_back({sdfImg_.sampler, sdfImg_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = refillPass_.set;
+        w.dstBinding = 3;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &imgInfos.back();
+        writes.push_back(w);
+    }
 
     // Macro & Smoke ping-pong
     for (uint32_t i = 0; i < 2; ++i) {
@@ -378,6 +390,7 @@ void LbmSolver::resizeGrid(uint32_t width, uint32_t height, const SdfGrid& sdfGr
 }
 
 void LbmSolver::uploadGeometry(SdfGrid& sdfGrid) {
+    ctx_.waitIdle();
     const VkDeviceSize cells = static_cast<VkDeviceSize>(width_) * height_;
     const VkDeviceSize maskBytes = cells * sizeof(uint32_t);
     const VkDeviceSize qBytes = cells * 8 * sizeof(float);
@@ -442,17 +455,15 @@ void LbmSolver::resetFlow(const SimulationSettings& settings, float refLength, b
     }
 
     const float sNu = settings.computeSNu(refLength);
-    const float tauNu = 1.0f / sNu;
-    const float magicLambda = 3.0f / 16.0f;
-    const float sGhost = std::clamp(1.0f / (magicLambda / std::max(tauNu - 0.5f, 1e-4f) + 0.5f), 0.8f, 1.92f);
+    const float sGhost = 1.65f;
 
     LbmPushConstants pc{};
     pc.width = width_;
     pc.height = height_;
     pc.inletUx = settings.inletUx;
     pc.sNu = sNu;
-    pc.sBulk = 1.63f;
-    pc.sEps = 1.14f;
+    pc.sBulk = 1.40f;
+    pc.sEps = 1.40f;
     pc.sGhost = sGhost;
     pc.stepCount = 0;
     pc.smokeDt = settings.smokeDt;
@@ -474,17 +485,15 @@ void LbmSolver::recordStep(VkCommandBuffer cmd, uint32_t frameIndex,
     const uint32_t gy = (height_ + 15) / 16;
 
     const float sNu = settings.computeSNu(refLength);
-    const float tauNu = 1.0f / sNu;
-    const float magicLambda = 3.0f / 16.0f;
-    const float sGhost = std::clamp(1.0f / (magicLambda / std::max(tauNu - 0.5f, 1e-4f) + 0.5f), 0.8f, 1.92f);
+    const float sGhost = 1.65f;
 
     LbmPushConstants pc{};
     pc.width = width_;
     pc.height = height_;
     pc.inletUx = settings.inletUx;
     pc.sNu = sNu;
-    pc.sBulk = 1.63f;
-    pc.sEps = 1.14f;
+    pc.sBulk = 1.40f;
+    pc.sEps = 1.40f;
     pc.sGhost = sGhost;
     pc.stepCount = stepCount_;
     pc.smokeDt = settings.smokeDt;

@@ -20,6 +20,7 @@ layout(push_constant) uniform PushConstants {
 layout(std430, binding = 0) buffer PopBufA { float fA[]; };
 layout(std430, binding = 1) buffer PopBufB { float fB[]; };
 layout(std430, binding = 2) buffer SolidMaskBuf { uint solidMask[]; };
+layout(binding = 3) uniform sampler2D sdfTex;
 
 void main() {
     int x = int(gl_GlobalInvocationID.x);
@@ -32,44 +33,86 @@ void main() {
 
     uint cellCount = pc.width * pc.height;
     uint idx = uint(y) * pc.width + uint(x);
-    if (solidMask[idx] != 2u) {
-        return;
-    }
+    uint flag = solidMask[idx];
 
-    // Average macroscopic state from surrounding valid fluid neighbors
-    float rhoSum = 0.0;
-    vec2 jSum = vec2(0.0);
-    int count = 0;
+    if (flag == 2u) {
+        // Newly uncovered cell (eraser): refill from valid surrounding fluid neighbors
+        float rhoSum = 0.0;
+        vec2 jSum = vec2(0.0);
+        int count = 0;
 
-    for (int k = 1; k < 9; ++k) {
-        ivec2 nb = ivec2(x, y) + C[k];
-        if (nb.x >= 0 && nb.x < Nx && nb.y >= 0 && nb.y < Ny) {
-            uint nbIdx = uint(nb.y) * pc.width + uint(nb.x);
-            if (solidMask[nbIdx] == 0u) {
-                float r = 0.0;
-                vec2 j = vec2(0.0);
-                for (int i = 0; i < 9; ++i) {
-                    float fi = fA[uint(i) * cellCount + nbIdx];
-                    r += fi;
-                    j += vec2(C[i]) * fi;
+        for (int k = 1; k < 9; ++k) {
+            ivec2 nb = ivec2(x, y) + C[k];
+            if (nb.x >= 0 && nb.x < Nx && nb.y >= 0 && nb.y < Ny) {
+                uint nbIdx = uint(nb.y) * pc.width + uint(nb.x);
+                if (solidMask[nbIdx] == 0u) {
+                    float r = 0.0;
+                    vec2 j = vec2(0.0);
+                    for (int i = 0; i < 9; ++i) {
+                        float fi = fA[uint(i) * cellCount + nbIdx];
+                        r += fi;
+                        j += vec2(C[i]) * fi;
+                    }
+                    rhoSum += r;
+                    jSum += j;
+                    count += 1;
                 }
-                rhoSum += r;
-                jSum += j;
-                count += 1;
             }
         }
+
+        float rho = (count > 0) ? max(rhoSum / float(count), 1e-4) : 1.0;
+        vec2 u = (count > 0) ? (jSum / max(rhoSum, 1e-4)) : vec2(pc.inletUx, 0.0);
+
+        float feq[9];
+        computeEquilibrium(rho, u, feq);
+        for (int i = 0; i < 9; ++i) {
+            uint off = uint(i) * cellCount + idx;
+            fA[off] = feq[i];
+            fB[off] = feq[i];
+        }
+        solidMask[idx] = 0u;
+    } else if (flag == 3u) {
+        // Fluid halo around newly painted solid: project out wall-normal velocity to prevent blast wave
+        float rho = 0.0;
+        vec2 j = vec2(0.0);
+        for (int i = 0; i < 9; ++i) {
+            float fi = fA[uint(i) * cellCount + idx];
+            rho += fi;
+            j += vec2(C[i]) * fi;
+        }
+        rho = max(rho, 1e-4);
+        vec2 u = j / rho;
+
+        ivec2 p = ivec2(x, y);
+        float d = texelFetch(sdfTex, p, 0).r;
+        float dx = texelFetch(sdfTex, ivec2(min(x + 1, Nx - 1), y), 0).r -
+                   texelFetch(sdfTex, ivec2(max(x - 1, 0), y), 0).r;
+        float dy = texelFetch(sdfTex, ivec2(x, min(y + 1, Ny - 1)), 0).r -
+                   texelFetch(sdfTex, ivec2(x, max(y - 1, 0)), 0).r;
+        vec2 grad = vec2(dx, dy);
+        float gradLen = length(grad);
+        if (gradLen > 1e-5) {
+            vec2 n = grad / gradLen; // outward normal from solid
+            const float R = 14.0;
+            float ratio = R / (R + max(d, 0.0));
+            float w = ratio * ratio * (1.0 - smoothstep(0.0, 18.0, d));
+            vec2 doublet = 2.0 * dot(u, n) * n - u;
+            u -= w * doublet;
+            float maxU = max(pc.inletUx * 2.2, 0.25);
+            float spd = length(u);
+            if (spd > maxU) {
+                u *= (maxU / spd);
+            }
+            rho = mix(rho, 1.0, w * 0.65);
+        }
+
+        float feq[9];
+        computeEquilibrium(rho, u, feq);
+        for (int i = 0; i < 9; ++i) {
+            uint off = uint(i) * cellCount + idx;
+            fA[off] = feq[i];
+            fB[off] = feq[i];
+        }
+        solidMask[idx] = 0u;
     }
-
-    float rho = (count > 0) ? max(rhoSum / float(count), 1e-4) : 1.0;
-    vec2 u = (count > 0) ? (jSum / max(rhoSum, 1e-4)) : vec2(pc.inletUx, 0.0);
-
-    float feq[9];
-    computeEquilibrium(rho, u, feq);
-    for (int i = 0; i < 9; ++i) {
-        uint off = uint(i) * cellCount + idx;
-        fA[off] = feq[i];
-        fB[off] = feq[i];
-    }
-
-    solidMask[idx] = 0u;
 }

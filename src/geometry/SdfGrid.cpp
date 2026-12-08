@@ -234,7 +234,8 @@ bool SdfGrid::setAirfoilPolygon(const std::vector<glm::vec2>& polygon) {
 
 bool SdfGrid::applyStroke(glm::vec2 p0, glm::vec2 p1, float radius, bool erase) {
     const float r = std::max(radius, 1.0f);
-    const int pad = static_cast<int>(std::ceil(r)) + 4;
+    const int haloPad = 18;
+    const int pad = static_cast<int>(std::ceil(r)) + haloPad + 2;
     const int minX = std::max(0, static_cast<int>(std::floor(std::min(p0.x, p1.x))) - pad);
     const int minY = std::max(0, static_cast<int>(std::floor(std::min(p0.y, p1.y))) - pad);
     const int maxX = std::min(static_cast<int>(width_) - 1, static_cast<int>(std::ceil(std::max(p0.x, p1.x))) + pad);
@@ -245,6 +246,7 @@ bool SdfGrid::applyStroke(glm::vec2 p0, glm::vec2 p1, float radius, bool erase) 
     }
 
     bool changed = false;
+    bool addedSolid = false;
     for (int y = minY; y <= maxY; ++y) {
         for (int x = minX; x <= maxX; ++x) {
             if (isWallProtected(x, y)) {
@@ -265,11 +267,29 @@ bool SdfGrid::applyStroke(glm::vec2 p0, glm::vec2 p1, float radius, bool erase) 
             const bool nowSolid = (newSdf <= 0.0f);
             if (!wasSolid && nowSolid) {
                 solidMask_[idx] = 1u;
+                addedSolid = true;
                 changed = true;
             } else if (wasSolid && !nowSolid) {
                 solidMask_[idx] = 2u; // Flag for GPU equilibrium refill
                 pendingRefill_ = true;
                 changed = true;
+            }
+        }
+    }
+
+    // Mark an 18-cell fluid halo around newly painted solid for divergence-free doublet pre-conditioning
+    if (addedSolid) {
+        const int hMinX = std::max(0, minX);
+        const int hMinY = std::max(0, minY);
+        const int hMaxX = std::min(static_cast<int>(width_) - 1, maxX);
+        const int hMaxY = std::min(static_cast<int>(height_) - 1, maxY);
+        for (int y = hMinY; y <= hMaxY; ++y) {
+            for (int x = hMinX; x <= hMaxX; ++x) {
+                const size_t idx = static_cast<size_t>(y) * width_ + static_cast<size_t>(x);
+                if (solidMask_[idx] == 0u && sdf_[idx] > 0.0f && sdf_[idx] <= static_cast<float>(haloPad)) {
+                    solidMask_[idx] = 3u;
+                    pendingRefill_ = true;
+                }
             }
         }
     }
@@ -320,7 +340,7 @@ void SdfGrid::recomputeLinkQRegion(int minX, int minY, int maxX, int maxY) {
 
 void SdfGrid::clearRefillFlags() {
     for (uint32_t& s : solidMask_) {
-        if (s == 2u) {
+        if (s == 2u || s == 3u) {
             s = 0u;
         }
     }

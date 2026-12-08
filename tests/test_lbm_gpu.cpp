@@ -135,6 +135,139 @@ void runCase(const wt::VulkanContext& ctx, const char* label, const char* code,
     }
 }
 
+void runCircleCase(const wt::VulkanContext& ctx) {
+    const uint32_t W = 512, H = 256;
+    wt::SdfGrid grid(W, H);
+    grid.applyStroke({180.0f, 128.0f}, {180.0f, 128.0f}, 18.0f, false);
+
+    wt::LbmSolver solver(ctx, W, H);
+    solver.uploadGeometry(grid);
+
+    wt::SimulationSettings settings;
+    settings.setSpeedMetersPerSecond(50.0f);
+    settings.reynoldsNumber = 2000.0f;
+    settings.substepsPerFrame = 20;
+    solver.resetFlow(settings, 36.0f, true);
+
+    std::cout << "\n=== Case: Simple Circle (r=18) ===\n";
+    for (int f = 0; f < 60; ++f) {
+        VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+        solver.recordStep(cmd, 0, settings, 36.0f);
+        ctx.endSingleTimeCommands(cmd);
+        if (f % 15 == 0 || f == 59) {
+            std::vector<float> pops;
+            solver.readbackPopulations(pops);
+            FlowStats st = analyzePopulations(pops, grid);
+            std::cout << "  frame=" << f << " step=" << solver.totalSteps()
+                      << " rho=[" << st.minRho << "," << st.maxRho << "]"
+                      << " max|u|=" << st.maxSpeed
+                      << " NaNs=" << st.nanCount << "\n";
+        }
+    }
+
+    // Now test stamping a second circle mid-flow (like user clicking Brush while running)
+    grid.applyStroke({260.0f, 128.0f}, {260.0f, 128.0f}, 18.0f, false);
+    solver.uploadGeometry(grid);
+    std::cout << "  --- After stamping 2nd circle mid-flow ---\n";
+    for (int f = 0; f < 40; ++f) {
+        VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+        solver.recordStep(cmd, 0, settings, 36.0f);
+        ctx.endSingleTimeCommands(cmd);
+        if (f == 0 || f == 1 || f == 5 || f == 15 || f == 39) {
+            std::vector<float> pops;
+            solver.readbackPopulations(pops);
+            FlowStats st = analyzePopulations(pops, grid);
+            std::cout << "  post-stamp frame=" << f << " rho=[" << st.minRho << "," << st.maxRho << "]"
+                      << " max|u|=" << st.maxSpeed
+                      << " NaNs=" << st.nanCount << "\n";
+            assert(st.nanCount == 0);
+        }
+    }
+
+    // Also test a dragged single brush stroke across flow
+    grid.applyStroke({220.0f, 95.0f}, {220.0f, 160.0f}, 10.0f, false);
+    solver.uploadGeometry(grid);
+    for (int f = 0; f < 20; ++f) {
+        VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+        solver.recordStep(cmd, 0, settings, 65.0f);
+        ctx.endSingleTimeCommands(cmd);
+    }
+    std::vector<float> pops;
+    solver.readbackPopulations(pops);
+    FlowStats st = analyzePopulations(pops, grid);
+    std::cout << "  post-stroke frame=19 rho=[" << st.minRho << "," << st.maxRho << "]"
+              << " max|u|=" << st.maxSpeed << " NaNs=" << st.nanCount << "\n";
+    assert(st.nanCount == 0);
+}
+
+void runSmallCircleRippleCheck(const wt::VulkanContext& ctx) {
+    const uint32_t W = 1024, H = 512;
+    wt::SdfGrid grid(W, H);
+    grid.applyStroke({460.0f, 256.0f}, {460.0f, 256.0f}, 10.0f, false);
+
+    wt::LbmSolver solver(ctx, W, H);
+    solver.uploadGeometry(grid);
+
+    wt::SimulationSettings settings;
+    settings.setSpeedMetersPerSecond(50.0f);
+    settings.reynoldsNumber = 2000.0f;
+    settings.substepsPerFrame = 20;
+    const float refLen = grid.estimateReferenceLength();
+    solver.resetFlow(settings, refLen, true);
+
+    for (int f = 0; f < 80; ++f) {
+        VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+        solver.recordStep(cmd, 0, settings, refLen);
+        ctx.endSingleTimeCommands(cmd);
+    }
+
+    std::vector<float> pops;
+    solver.readbackPopulations(pops);
+
+    constexpr int cx[9] = {0, 1, 0, -1, 0, 1, -1, -1, 1};
+    constexpr int cy[9] = {0, 0, 1, 0, -1, 1, 1, -1, -1};
+    const uint32_t n = W * H;
+    std::vector<float> ux(n, 0.0f), uy(n, 0.0f);
+    for (uint32_t idx = 0; idx < n; ++idx) {
+        if (grid.solidMask()[idx] == 1u) continue;
+        float r = 0.0f, jx = 0.0f, jy = 0.0f;
+        for (int i = 0; i < 9; ++i) {
+            float fi = pops[static_cast<size_t>(i) * n + idx];
+            r += fi;
+            jx += cx[i] * fi;
+            jy += cy[i] * fi;
+        }
+        ux[idx] = jx / std::max(r, 1e-4f);
+        uy[idx] = jy / std::max(r, 1e-4f);
+    }
+
+    // Measure upstream striations (x in [20, 220], y in [20, H-20])
+    float maxUpstreamDev = 0.0f;
+    for (uint32_t y = 20; y < H - 20; ++y) {
+        for (uint32_t x = 20; x < 220; ++x) {
+            float dev = std::hypot(ux[y * W + x] - settings.inletUx, uy[y * W + x]);
+            maxUpstreamDev = std::max(maxUpstreamDev, dev);
+        }
+    }
+
+    // Measure checkerboard Laplacian noise in wake (x in [475, 750], y in [160, 352])
+    double wakeChecker = 0.0;
+    int wakeCount = 0;
+    for (uint32_t y = 160; y < 352; ++y) {
+        for (uint32_t x = 475; x < 750; ++x) {
+            uint32_t idx = y * W + x;
+            if (grid.solidMask()[idx] == 1u) continue;
+            float avgUx = 0.25f * (ux[idx - 1] + ux[idx + 1] + ux[idx - W] + ux[idx + W]);
+            float avgUy = 0.25f * (uy[idx - 1] + uy[idx + 1] + uy[idx - W] + uy[idx + W]);
+            wakeChecker += std::hypot(ux[idx] - avgUx, uy[idx] - avgUy);
+            ++wakeCount;
+        }
+    }
+    std::cout << "\n=== Small Circle (1024x512, r=10, 1600 steps) ===\n"
+              << "  upstreamMaxDev=" << maxUpstreamDev
+              << "  wakeCheckerAvg=" << (wakeChecker / std::max(wakeCount, 1)) << "\n";
+}
+
 } // namespace
 
 int main() {
@@ -157,6 +290,8 @@ int main() {
         runCase(ctx, "Ultra High Re 200000", "2412", 6.0f, 0.08f, 200000.0f, 150, 20);
         runCase(ctx, "High Speed u0=0.16", "2412", 6.0f, 0.16f, 5000.0f, 150, 20);
         runCase(ctx, "Max Speed u0=0.22 AoA=12", "2412", 12.0f, 0.22f, 50000.0f, 150, 20);
+        runCircleCase(ctx);
+        runSmallCircleRippleCheck(ctx);
     }
 
     glfwDestroyWindow(win);

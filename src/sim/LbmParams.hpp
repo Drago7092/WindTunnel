@@ -19,12 +19,15 @@ enum class DrawToolMode : uint32_t {
 };
 
 struct SimulationSettings {
-    static constexpr float kMinInletUx = 0.02f;
-    static constexpr float kMaxInletUx = 0.22f;
+    static constexpr float kMinSpeedMps = 5.0f;
+    static constexpr float kMaxSpeedMps = 200.0f;
+    static constexpr float kMinInletUx = 0.035f;
+    static constexpr float kMaxInletUx = 0.20f;
     static constexpr float kSqrt3 = 1.7320508f;
     static constexpr float kSpeedOfSoundMps = 340.29f; // Sea-level ISA air
 
-    float inletUx = 0.08f;          // Lattice inlet velocity (Ma = sqrt(3) * u0)
+    float inletSpeedMps = 50.0f;    // Physical wind-tunnel airspeed (m/s)
+    float inletUx = 0.035f + (0.20f - 0.035f) * ((50.0f - 5.0f) / 195.0f);
     float reynoldsNumber = 2000.0f; // Re = u0 * L_ref / nu
     int substepsPerFrame = 20;      // LBM iterations per rendered frame (10..50)
     float forceEmaAlpha = 0.10f;    // EMA smoothing factor for CL/CD (lower = smoother)
@@ -35,11 +38,21 @@ struct SimulationSettings {
     float smokeDt = 14.0f;
 
     float speedMetersPerSecond() const {
-        return inletUx * kSqrt3 * kSpeedOfSoundMps;
+        return inletSpeedMps;
     }
 
     void setSpeedMetersPerSecond(float mps) {
-        inletUx = std::clamp(mps / (kSqrt3 * kSpeedOfSoundMps), kMinInletUx, kMaxInletUx);
+        inletSpeedMps = std::clamp(mps, kMinSpeedMps, kMaxSpeedMps);
+        const float t = (inletSpeedMps - kMinSpeedMps) / (kMaxSpeedMps - kMinSpeedMps);
+        inletUx = kMinInletUx + (kMaxInletUx - kMinInletUx) * t;
+    }
+
+    float physicalMach() const {
+        return inletSpeedMps / kSpeedOfSoundMps;
+    }
+
+    float latticeMach() const {
+        return inletUx * kSqrt3;
     }
 
     float computeViscosity(float refLength) const {
@@ -67,6 +80,7 @@ struct LbmPushConstants {
     uint32_t stepCount = 0;
     float smokeDt = 14.0f;
     uint32_t clearSmoke = 1;
+    uint32_t accumulateForce = 0;
 };
 
 struct ReducePushConstants {

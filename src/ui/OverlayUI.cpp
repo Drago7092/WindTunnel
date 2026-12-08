@@ -151,13 +151,11 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
         }
 
         float speedMps = simSettings.speedMetersPerSecond();
-        constexpr float minMps = SimulationSettings::kMinInletUx * SimulationSettings::kSqrt3 * SimulationSettings::kSpeedOfSoundMps;
-        constexpr float maxMps = SimulationSettings::kMaxInletUx * SimulationSettings::kSqrt3 * SimulationSettings::kSpeedOfSoundMps;
-        if (ImGui::SliderFloat("Inlet Speed", &speedMps, minMps, maxMps, "%.1f m/s")) {
+        if (ImGui::SliderFloat("Inlet Speed", &speedMps,
+                               SimulationSettings::kMinSpeedMps,
+                               SimulationSettings::kMaxSpeedMps, "%.1f m/s")) {
             simSettings.setSpeedMetersPerSecond(speedMps);
         }
-        ImGui::SliderFloat("Lattice u0", &simSettings.inletUx,
-                           SimulationSettings::kMinInletUx, SimulationSettings::kMaxInletUx, "%.3f");
         ImGui::SliderFloat("Reynolds Re", &simSettings.reynoldsNumber, 100.0f, 200000.0f, "%.0f",
                            ImGuiSliderFlags_Logarithmic);
         ImGui::SliderInt("Sub-steps / Frame", &simSettings.substepsPerFrame, 10, 50);
@@ -193,27 +191,39 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
 
     ImGui::End();
 
-    // Right Telemetry Window
-    ImGui::SetNextWindowPos(ImVec2(1210.0f, 14.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(376.0f, 540.0f), ImGuiCond_FirstUseEver);
+    // Right Telemetry Window (anchored to right edge of viewport)
+    const float displayW = std::max(ImGui::GetIO().DisplaySize.x, 800.0f);
+    ImGui::SetNextWindowPos(ImVec2(displayW - 384.0f, 14.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(370.0f, 580.0f), ImGuiCond_FirstUseEver);
     ImGui::Begin("Live Aerodynamic Telemetry", nullptr, ImGuiWindowFlags_NoCollapse);
 
-    ImGui::Text("CL:   %+.4f", current.cl); ImGui::SameLine(140.0f);
-    ImGui::Text("CD:   %+.4f", current.cd); ImGui::SameLine(265.0f);
+    ImGui::Text("CL:   %+.4f", current.cl); ImGui::SameLine(135.0f);
+    ImGui::Text("CD:   %+.4f", current.cd); ImGui::SameLine(260.0f);
     ImGui::Text("L/D: %+.2f", current.lOverD);
 
-    ImGui::Text("Speed: %.1f m/s", current.speedMps); ImGui::SameLine(140.0f);
-    ImGui::Text("Ma: %.3f", current.mach); ImGui::SameLine(265.0f);
+    ImGui::Text("Speed: %.1f m/s", current.speedMps); ImGui::SameLine(135.0f);
+    ImGui::Text("Ma: %.3f", current.mach); ImGui::SameLine(260.0f);
     ImGui::Text("FPS: %.0f", current.fps);
-
-    ImGui::TextDisabled("MLUPS: %.1f  |  Step: %llu",
-                        current.mlups, static_cast<unsigned long long>(current.totalSteps));
 
     if (ImGui::Button("Clear Plots")) {
         actions.resetTelemetry = true;
     }
     ImGui::SameLine();
     ImGui::Checkbox("Show Raw Signal", &uiState.showRawForces);
+
+    if (ImGui::CollapsingHeader("Advanced Telemetry")) {
+        ImGui::Text("Lattice u0: %.4f", current.latticeUx);
+        ImGui::SameLine(185.0f);
+        ImGui::Text("Lattice Ma: %.3f", current.latticeMach);
+
+        ImGui::Text("MLUPS: %.1f", current.mlups);
+        ImGui::SameLine(185.0f);
+        ImGui::Text("Steps: %llu", static_cast<unsigned long long>(current.totalSteps));
+
+        ImGui::Text("nu: %.5f", current.nu);
+        ImGui::SameLine(185.0f);
+        ImGui::Text("tau_nu: %.4f", current.tauNu);
+    }
 
     std::vector<float> xs(xAxis_.begin(), xAxis_.end());
     std::vector<float> cls(clHistory_.begin(), clHistory_.end());

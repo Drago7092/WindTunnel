@@ -14,6 +14,7 @@ layout(push_constant) uniform PushConstants {
     uint stepCount;
     float smokeDt;
     uint clearSmoke;
+    uint accumulateForce;
 } pc;
 
 // fStarIn holds post-collision populations f* at time t.
@@ -22,7 +23,7 @@ layout(std430, binding = 0) buffer PopOut { float fOut[]; };
 layout(std430, binding = 1) readonly buffer PopStarIn { float fStarIn[]; };
 layout(std430, binding = 2) readonly buffer SolidMaskBuf { uint solidMask[]; };
 layout(std430, binding = 3) readonly buffer LinkQBuf { float linkQ[]; };
-layout(std430, binding = 4) writeonly buffer ForceCellBuf { vec2 forceCells[]; };
+layout(std430, binding = 4) buffer ForceCellBuf { vec2 forceCells[]; };
 
 void main() {
     int x = int(gl_GlobalInvocationID.x);
@@ -37,7 +38,9 @@ void main() {
     uint idx = uint(y) * pc.width + uint(x);
 
     if (solidMask[idx] == 1u) {
-        forceCells[idx] = vec2(0.0);
+        if (pc.accumulateForce == 0u) {
+            forceCells[idx] = vec2(0.0);
+        }
         return;
     }
 
@@ -127,5 +130,9 @@ void main() {
     for (int i = 0; i < 9; ++i) {
         fOut[uint(i) * cellCount + idx] = fNew[i];
     }
-    forceCells[idx] = localForce;
+    if (pc.accumulateForce != 0u) {
+        forceCells[idx] += localForce;
+    } else {
+        forceCells[idx] = localForce;
+    }
 }

@@ -370,10 +370,50 @@ void LbmSolver::resizeGrid(uint32_t width, uint32_t height, const SdfGrid& sdfGr
 
 void LbmSolver::uploadGeometry(SdfGrid& sdfGrid) {
     const VkDeviceSize cells = static_cast<VkDeviceSize>(width_) * height_;
-    ctx_.uploadBufferStaged(sdfGrid.solidMask().data(), cells * sizeof(uint32_t), solidMaskBuf_.buffer);
-    ctx_.uploadBufferStaged(sdfGrid.linkQ().data(), cells * 8 * sizeof(float), linkQBuf_.buffer);
-    ctx_.uploadImage2DStaged(sdfGrid.sdf().data(), cells * sizeof(float), sdfImg_,
-                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const VkDeviceSize maskBytes = cells * sizeof(uint32_t);
+    const VkDeviceSize qBytes = cells * 8 * sizeof(float);
+    const VkDeviceSize sdfBytes = cells * sizeof(float);
+    const VkDeviceSize totalBytes = maskBytes + qBytes + sdfBytes;
+
+    BufferResource staging;
+    ctx_.createBuffer(totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      staging, true);
+
+    auto* dst = static_cast<uint8_t*>(staging.mapped);
+    std::memcpy(dst, sdfGrid.solidMask().data(), static_cast<size_t>(maskBytes));
+    std::memcpy(dst + maskBytes, sdfGrid.linkQ().data(), static_cast<size_t>(qBytes));
+    std::memcpy(dst + maskBytes + qBytes, sdfGrid.sdf().data(), static_cast<size_t>(sdfBytes));
+
+    VkCommandBuffer cmd = ctx_.beginSingleTimeCommands();
+
+    VkBufferCopy maskCopy{0, 0, maskBytes};
+    vkCmdCopyBuffer(cmd, staging.buffer, solidMaskBuf_.buffer, 1, &maskCopy);
+
+    VkBufferCopy qCopy{maskBytes, 0, qBytes};
+    vkCmdCopyBuffer(cmd, staging.buffer, linkQBuf_.buffer, 1, &qCopy);
+
+    ctx_.transitionImageLayout(cmd, sdfImg_.image,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0, VK_ACCESS_TRANSFER_WRITE_BIT);
+
+    VkBufferImageCopy imgRegion{};
+    imgRegion.bufferOffset = maskBytes + qBytes;
+    imgRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    imgRegion.imageSubresource.mipLevel = 0;
+    imgRegion.imageSubresource.baseArrayLayer = 0;
+    imgRegion.imageSubresource.layerCount = 1;
+    imgRegion.imageExtent = {sdfImg_.width, sdfImg_.height, 1};
+    vkCmdCopyBufferToImage(cmd, staging.buffer, sdfImg_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imgRegion);
+
+    ctx_.transitionImageLayout(cmd, sdfImg_.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+    ctx_.endSingleTimeCommands(cmd);
+    ctx_.destroyBuffer(staging);
 
     if (sdfGrid.hasPendingRefill()) {
         pendingRefill_ = true;
@@ -454,6 +494,7 @@ void LbmSolver::recordStep(VkCommandBuffer cmd, uint32_t frameIndex,
 
     for (uint32_t s = 0; s < substeps; ++s) {
         pc.stepCount = stepCount_;
+        pc.accumulateForce = (s == 0u) ? 0u : 1u;
 
         // 1. MRT Collision (fA -> fB)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, collidePass_.pipeline);
@@ -463,7 +504,7 @@ void LbmSolver::recordStep(VkCommandBuffer cmd, uint32_t frameIndex,
         vkCmdDispatch(cmd, gx, gy, 1);
         insertComputeBarrier(cmd);
 
-        // 2. Streaming + Bouzidi + Tunnel BCs + MEM local forces (fB -> fA)
+        // 2. Streaming + Bouzidi + Tunnel BCs + MEM accumulation into forceCellBuf (fB -> fA)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, streamPass_.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, streamPass_.pipelineLayout,
                                 0, 1, &streamPass_.set, 0, nullptr);
@@ -471,29 +512,29 @@ void LbmSolver::recordStep(VkCommandBuffer cmd, uint32_t frameIndex,
         vkCmdDispatch(cmd, gx, gy, 1);
         insertComputeBarrier(cmd);
 
-        // 3. Parallel MEM Force Reduction (Pass 0: cells -> partials, Pass 1: partials -> total)
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reducePass_.pipeline);
-        ReducePushConstants rpc{};
-        rpc.count = cellCount;
-        rpc.passMode = 0u;
-        rpc.accumulate = 0u;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reducePass_.pipelineLayout,
-                                0, 1, &reducePass_.set, 0, nullptr);
-        vkCmdPushConstants(cmd, reducePass_.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
-        vkCmdDispatch(cmd, numReduceGroups_, 1, 1);
-        insertComputeBarrier(cmd);
-
-        rpc.count = numReduceGroups_;
-        rpc.passMode = 1u;
-        rpc.accumulate = (s == 0u) ? 0u : 1u;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reducePass_.pipelineLayout,
-                                0, 1, &reduceSet1_, 0, nullptr);
-        vkCmdPushConstants(cmd, reducePass_.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
-        vkCmdDispatch(cmd, 1, 1, 1);
-        insertComputeBarrier(cmd);
-
         ++stepCount_;
     }
+
+    // 3. Parallel MEM Force Reduction once per frame over all accumulated sub-steps
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reducePass_.pipeline);
+    ReducePushConstants rpc{};
+    rpc.count = cellCount;
+    rpc.passMode = 0u;
+    rpc.accumulate = 0u;
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reducePass_.pipelineLayout,
+                            0, 1, &reducePass_.set, 0, nullptr);
+    vkCmdPushConstants(cmd, reducePass_.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
+    vkCmdDispatch(cmd, numReduceGroups_, 1, 1);
+    insertComputeBarrier(cmd);
+
+    rpc.count = numReduceGroups_;
+    rpc.passMode = 1u;
+    rpc.accumulate = 0u;
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reducePass_.pipelineLayout,
+                            0, 1, &reduceSet1_, 0, nullptr);
+    vkCmdPushConstants(cmd, reducePass_.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
+    vkCmdDispatch(cmd, 1, 1, 1);
+    insertComputeBarrier(cmd);
 
     // Copy summed frame force to host-visible readback buffer for this frame-in-flight slot
     VkMemoryBarrier copyBarrier{};

@@ -14,6 +14,7 @@ layout(push_constant) uniform PushConstants {
     uint stepCount;
     float smokeDt;
     uint clearSmoke;
+    uint accumulateForce;
 } pc;
 
 layout(std430, binding = 0) readonly buffer PopIn { float fIn[]; };
@@ -83,7 +84,7 @@ void main() {
     float piYY = (1.0 / 6.0) * neqE - 0.5 * neqPxx;
     float piXY = neqPxy;
     float Q = sqrt(piXX * piXX + piYY * piYY + 2.0 * piXY * piXY);
-    const float Cs = 0.16;
+    const float Cs = 0.12;
     float tauEff = 0.5 * (tau0 + sqrt(tau0 * tau0 + (18.0 * 1.41421356 * Cs * Cs * Q) * invRho));
     float sNu = 1.0 / max(tauEff, 0.502);
 

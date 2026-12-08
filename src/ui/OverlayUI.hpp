@@ -16,9 +16,9 @@ namespace wt {
 struct UIState {
     // NACA Airfoil Generator (live updates always active)
     char nacaCode[16] = "2412";
-    float aoaDegrees = 6.0f;
+    float aoaDegrees = 5.0f;
     float chordRatio = 0.18f; // Fraction of grid width
-    float centerXRatio = 0.28f;
+    float centerXRatio = 0.40f;
     float centerYRatio = 0.50f;
     std::string airfoilError;
 
@@ -49,6 +49,8 @@ struct TelemetrySnapshot {
     float lOverD = 0.0f;
     float speedMps = 0.0f;
     float mach = 0.0f;
+    float latticeUx = 0.0f;
+    float latticeMach = 0.0f;
     float nu = 0.0f;
     float tauNu = 0.5f;
     float fps = 0.0f;

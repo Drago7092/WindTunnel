@@ -132,6 +132,23 @@ bool SdfGrid::setAirfoilPolygon(const std::vector<glm::vec2>& polygon) {
     std::fill(linkQ_.begin(), linkQ_.end(), -1.0f);
 
     const size_t nVerts = polygon.size();
+    struct SegBox {
+        glm::vec2 a;
+        glm::vec2 b;
+        float minX, minY, maxX, maxY;
+    };
+    std::vector<SegBox> segs;
+    segs.reserve(nVerts);
+    for (size_t i = 0, j = nVerts - 1; i < nVerts; j = i++) {
+        const glm::vec2& a = polygon[j];
+        const glm::vec2& b = polygon[i];
+        segs.push_back({
+            a, b,
+            std::min(a.x, b.x), std::min(a.y, b.y),
+            std::max(a.x, b.x), std::max(a.y, b.y)
+        });
+    }
+
     for (int y = minY; y <= maxY; ++y) {
         for (int x = minX; x <= maxX; ++x) {
             const size_t idx = static_cast<size_t>(y) * width_ + static_cast<size_t>(x);
@@ -141,8 +158,13 @@ bool SdfGrid::setAirfoilPolygon(const std::vector<glm::vec2>& polygon) {
             }
             const glm::vec2 p(static_cast<float>(x), static_cast<float>(y));
             float minDistSq = std::numeric_limits<float>::max();
-            for (size_t i = 0, j = nVerts - 1; i < nVerts; j = i++) {
-                const float d2 = distancePointToSegmentSq(p, polygon[j], polygon[i]);
+            for (const auto& s : segs) {
+                const float dx = (p.x < s.minX) ? (s.minX - p.x) : ((p.x > s.maxX) ? (p.x - s.maxX) : 0.0f);
+                const float dy = (p.y < s.minY) ? (s.minY - p.y) : ((p.y > s.maxY) ? (p.y - s.maxY) : 0.0f);
+                if (dx * dx + dy * dy >= minDistSq) {
+                    continue;
+                }
+                const float d2 = distancePointToSegmentSq(p, s.a, s.b);
                 if (d2 < minDistSq) {
                     minDistSq = d2;
                 }

@@ -269,7 +269,9 @@ void Application::run() {
         telemetry.cdRaw = cdRaw;
         telemetry.lOverD = lOverD;
         telemetry.speedMps = simSettings_.speedMetersPerSecond();
-        telemetry.mach = simSettings_.inletUx * std::sqrt(3.0f);
+        telemetry.mach = simSettings_.physicalMach();
+        telemetry.latticeUx = simSettings_.inletUx;
+        telemetry.latticeMach = simSettings_.latticeMach();
         telemetry.nu = simSettings_.computeViscosity(activeRefLength_);
         telemetry.tauNu = simSettings_.computeTauNu(activeRefLength_);
         telemetry.fps = smoothedFps;

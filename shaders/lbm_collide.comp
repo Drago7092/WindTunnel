@@ -45,11 +45,23 @@ void main() {
     float m[9];
     toMoments(f, m);
 
-    float rho = max(m[0], 1e-4);
+    float rho = clamp(m[0], 0.1, 10.0);
     float jx = m[3];
     float jy = m[5];
-    float j2 = jx * jx + jy * jy;
     float invRho = 1.0 / rho;
+
+    // Velocity magnitude limiter for extreme Mach safety (u < 0.45 < cs)
+    vec2 u = vec2(jx, jy) * invRho;
+    float speed = length(u);
+    if (speed > 0.45) {
+        u *= (0.45 / speed);
+        jx = u.x * rho;
+        jy = u.y * rho;
+        m[3] = jx;
+        m[5] = jy;
+    }
+
+    float j2 = jx * jx + jy * jy;
 
     float meq[9];
     meq[0] = rho;
@@ -62,26 +74,78 @@ void main() {
     meq[7] = (jx * jx - jy * jy) * invRho;
     meq[8] = (jx * jy) * invRho;
 
-    // Outlet sponge damping layer to prevent acoustic & vortex reflections
-    float sNu = pc.sNu;
+    // Smagorinsky LES sub-grid turbulence viscosity from non-equilibrium stress moments
+    float tau0 = 1.0 / max(pc.sNu, 0.5);
+    float neqE = m[1] - meq[1];
+    float neqPxx = m[7] - meq[7];
+    float neqPxy = m[8] - meq[8];
+    float piXX = (1.0 / 6.0) * neqE + 0.5 * neqPxx;
+    float piYY = (1.0 / 6.0) * neqE - 0.5 * neqPxx;
+    float piXY = neqPxy;
+    float Q = sqrt(piXX * piXX + piYY * piYY + 2.0 * piXY * piXY);
+    const float Cs = 0.16;
+    float tauEff = 0.5 * (tau0 + sqrt(tau0 * tau0 + (18.0 * 1.41421356 * Cs * Cs * Q) * invRho));
+    float sNu = 1.0 / max(tauEff, 0.502);
+
+    // Acoustic & vortex sponge damping along outer tunnel margins
     float sBulk = pc.sBulk;
     float sEps = pc.sEps;
-    const uint spongeWidth = 24u;
-    if (pc.width > spongeWidth * 2u && x >= pc.width - spongeWidth) {
-        float t = float(x - (pc.width - spongeWidth)) / float(spongeWidth);
-        float w = t * t;
-        sNu = mix(sNu, 1.0, w * 0.85);
-        sBulk = mix(sBulk, 1.2, w);
-        sEps = mix(sEps, 1.0, w);
+    float sGhost = pc.sGhost;
+
+    // Outlet sponge (right 24 cells)
+    float spongeOut = 0.0;
+    if (pc.width > 64u && x >= pc.width - 24u) {
+        float t = float(x - (pc.width - 24u)) / 24.0;
+        spongeOut = t * t;
+    }
+    // Inlet & top/bottom Rayleigh acoustic absorbing layer (12 cells)
+    float spongeWall = 0.0;
+    if (pc.height > 48u) {
+        float dyBot = (y < 12u) ? float(12u - y) / 12.0 : 0.0;
+        float dyTop = (y >= pc.height - 12u) ? float(y - (pc.height - 12u) + 1u) / 12.0 : 0.0;
+        spongeWall = max(spongeWall, max(dyBot * dyBot, dyTop * dyTop));
+    }
+    if (pc.width > 48u && x > 0u && x < 12u) {
+        float dxIn = float(12u - x) / 12.0;
+        spongeWall = max(spongeWall, dxIn * dxIn);
+    }
+
+    float spongeAcoustic = max(spongeOut, spongeWall);
+    sBulk = mix(sBulk, 0.55, spongeAcoustic * 0.90);
+    sEps  = mix(sEps,  0.55, spongeAcoustic * 0.90);
+    sNu   = mix(sNu,   1.0,  spongeOut * 0.85);
+
+    // Gentle non-reflecting pressure & transverse-velocity damping in outer border sponge
+    if (spongeAcoustic > 0.0) {
+        float damp = spongeAcoustic * 0.08;
+        rho = mix(rho, 1.0, damp);
+        jy = mix(jy, 0.0, spongeWall * 0.06);
+        if (spongeOut > 0.0) {
+            jx = mix(jx, rho * pc.inletUx, spongeOut * 0.02);
+        }
+        j2 = jx * jx + jy * jy;
+        invRho = 1.0 / rho;
+        m[0] = rho;
+        m[3] = jx;
+        m[5] = jy;
+        meq[0] = rho;
+        meq[1] = -2.0 * rho + 3.0 * j2 * invRho;
+        meq[2] =  rho - 3.0 * j2 * invRho;
+        meq[3] =  jx;
+        meq[4] = -jx;
+        meq[5] =  jy;
+        meq[6] = -jy;
+        meq[7] = (jx * jx - jy * jy) * invRho;
+        meq[8] = (jx * jy) * invRho;
     }
 
     // Relaxation rates S = diag(0, s_e, s_eps, 0, s_q, 0, s_q, s_nu, s_nu)
-    m[1] -= sBulk     * (m[1] - meq[1]);
-    m[2] -= sEps      * (m[2] - meq[2]);
-    m[4] -= pc.sGhost * (m[4] - meq[4]);
-    m[6] -= pc.sGhost * (m[6] - meq[6]);
-    m[7] -= sNu       * (m[7] - meq[7]);
-    m[8] -= sNu       * (m[8] - meq[8]);
+    m[1] -= sBulk  * (m[1] - meq[1]);
+    m[2] -= sEps   * (m[2] - meq[2]);
+    m[4] -= sGhost * (m[4] - meq[4]);
+    m[6] -= sGhost * (m[6] - meq[6]);
+    m[7] -= sNu    * (m[7] - meq[7]);
+    m[8] -= sNu    * (m[8] - meq[8]);
 
     float fStar[9];
     toPopulations(m, fStar);

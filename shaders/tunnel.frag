@@ -89,13 +89,21 @@ void main() {
     col = mix(col, obstacleCol, solidFill);
     col = mix(col, rimCol, rim * (1.0 - solidFill * 0.4));
 
-    // Interactive brush / eraser cursor preview
-    if (pc.showBrush != 0u) {
+    // Interactive brush / eraser / probe cursor preview
+    if (pc.showBrush == 1u || pc.showBrush == 2u) {
         vec2 gridPos = simUV * pc.gridSize;
         float dist = length(gridPos - pc.brushGridPos);
         float ring = 1.0 - smoothstep(0.0, 1.5, abs(dist - pc.brushRadius));
         vec3 ringCol = (pc.showBrush == 1u) ? vec3(0.2, 0.95, 0.45) : vec3(0.98, 0.35, 0.25);
         col = mix(col, ringCol, ring * 0.9);
+    } else if (pc.showBrush == 3u) {
+        vec2 gridPos = simUV * pc.gridSize;
+        vec2 d = abs(gridPos - pc.brushGridPos);
+        float crossX = (d.x < 0.8 && d.y < 10.0 && d.y > 2.0) ? 1.0 : 0.0;
+        float crossY = (d.y < 0.8 && d.x < 10.0 && d.x > 2.0) ? 1.0 : 0.0;
+        float dotC = 1.0 - smoothstep(1.2, 2.2, length(d));
+        float reticle = clamp(max(max(crossX, crossY), dotC), 0.0, 1.0);
+        col = mix(col, vec3(0.20, 0.95, 1.0), reticle * 0.95);
     }
 
     outColor = vec4(col, 1.0);

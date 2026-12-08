@@ -197,7 +197,7 @@ void Application::handleMouseDrawing(const glm::vec4& viewportRect) {
     const bool mouseDown =
         (glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) &&
         !ui_->wantsMouseCapture() &&
-        uiState_.drawMode != DrawToolMode::None &&
+        (uiState_.drawMode == DrawToolMode::Brush || uiState_.drawMode == DrawToolMode::Eraser) &&
         cursorInViewport_;
 
     if (mouseDown) {
@@ -289,8 +289,51 @@ void Application::run() {
         const glm::vec4 viewportRect = computeViewportRect(extent.width, extent.height);
         handleMouseDrawing(viewportRect);
 
-        const UIActions actions = ui_->draw(uiState_, simSettings_, telemetry, solver_->width(), solver_->height());
+        const bool probeActive = (uiState_.drawMode == DrawToolMode::Probe) &&
+                                 cursorInViewport_ &&
+                                 !ui_->wantsMouseCapture();
 
+        ProbeReadout probe{};
+        if (probeActive) {
+            const glm::vec4 rawProbe = solver_->readProbeForFrame(currentFrame_);
+            const float inletMps = simSettings_.speedMetersPerSecond();
+            const float scaleMps = inletMps / std::max(simSettings_.inletUx, 1e-5f);
+            const float uxMps = rawProbe.x * scaleMps;
+            const float uyMps = rawProbe.y * scaleMps;
+            const float cp = (2.0f * rawProbe.z) /
+                             (3.0f * std::max(simSettings_.inletUx * simSettings_.inletUx, 1e-6f));
+
+            probe.active = true;
+            probe.gridX = std::clamp(static_cast<int>(std::floor(currGridPos_.x)), 0, static_cast<int>(solver_->width()) - 1);
+            probe.gridY = std::clamp(static_cast<int>(std::floor(currGridPos_.y)), 0, static_cast<int>(solver_->height()) - 1);
+            probe.uxMps = uxMps;
+            probe.uyMps = uyMps;
+            probe.speedMps = std::hypot(uxMps, uyMps);
+            probe.cp = cp;
+            probe.pressurePa = 0.5f * 1.225f * inletMps * inletMps * cp;
+            probe.deltaRho = rawProbe.z;
+        }
+
+        const UIActions actions = ui_->draw(uiState_, simSettings_, telemetry, probe,
+                                            solver_->width(), solver_->height());
+
+        if (actions.resetAll) {
+            uiState_ = UIState{};
+            simSettings_ = SimulationSettings{};
+            const auto [defW, defH] = kGridPresets[uiState_.gridPresetIndex];
+            if (solver_->width() != defW || solver_->height() != defH) {
+                sdfGrid_->resize(defW, defH);
+                applyAirfoil();
+                solver_->resizeGrid(defW, defH, *sdfGrid_, simSettings_, activeRefLength_);
+                renderer_->updateSolverDescriptors(*solver_);
+            } else {
+                applyAirfoil();
+                solver_->resetFlow(simSettings_, activeRefLength_, true);
+            }
+            smoothedForce_ = {0.0f, 0.0f};
+            hasSmoothedForce_ = false;
+            ui_->clearTelemetry();
+        }
         if (actions.resizeGrid) {
             const auto [newW, newH] = kGridPresets[uiState_.gridPresetIndex];
             sdfGrid_->resize(newW, newH);
@@ -331,6 +374,9 @@ void Application::run() {
 
         if (!simSettings_.paused) {
             solver_->recordStep(frame.cmd, currentFrame_, simSettings_, activeRefLength_);
+        }
+        if (probeActive) {
+            solver_->recordProbeReadback(frame.cmd, currentFrame_, probe.gridX, probe.gridY);
         }
 
         VkClearValue clearColor{};

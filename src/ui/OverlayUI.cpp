@@ -97,7 +97,8 @@ bool OverlayUI::wantsMouseCapture() const {
 }
 
 UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
-                          const TelemetrySnapshot& current, uint32_t gridW, uint32_t gridH) {
+                          const TelemetrySnapshot& current, const ProbeReadout& probe,
+                          uint32_t gridW, uint32_t gridH) {
     UIActions actions;
 
     ImGui_ImplVulkan_NewFrame();
@@ -132,12 +133,21 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
         int mode = static_cast<int>(uiState.drawMode);
         ImGui::RadioButton("Off", &mode, 0); ImGui::SameLine();
         ImGui::RadioButton("Brush", &mode, 1); ImGui::SameLine();
-        ImGui::RadioButton("Eraser", &mode, 2);
+        ImGui::RadioButton("Eraser", &mode, 2); ImGui::SameLine();
+        ImGui::RadioButton("Probe", &mode, 3);
         uiState.drawMode = static_cast<DrawToolMode>(mode);
 
         ImGui::SliderFloat("Brush Radius", &uiState.brushRadius, 2.0f, 40.0f, "%.1f px");
         if (ImGui::Button("Clear Domain", ImVec2(-1.0f, 0.0f))) {
             actions.clearDomain = true;
+        }
+        if (ImGui::Button("Reset to Original State", ImVec2(-1.0f, 0.0f))) {
+            actions.resetAll = true;
+        }
+        if (probe.active) {
+            ImGui::Separator();
+            ImGui::Text("Probe (%d, %d): %.2f m/s | %+.1f Pa (Cp %+.3f)",
+                        probe.gridX, probe.gridY, probe.speedMps, probe.pressurePa, probe.cp);
         }
     }
 
@@ -261,6 +271,17 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
     }
 
     ImGui::End();
+
+    if (probe.active) {
+        ImGui::BeginTooltip();
+        ImGui::Text("Flow Probe (%d, %d)", probe.gridX, probe.gridY);
+        ImGui::Separator();
+        ImGui::Text("Speed:    %.2f m/s", probe.speedMps);
+        ImGui::Text("Velocity: (%+.1f, %+.1f) m/s", probe.uxMps, probe.uyMps);
+        ImGui::Text("Pressure: %+.1f Pa  (Cp: %+.3f)", probe.pressurePa, probe.cp);
+        ImGui::TextDisabled("delta_rho: %+.5f", probe.deltaRho);
+        ImGui::EndTooltip();
+    }
 
     ImGui::Render();
     return actions;

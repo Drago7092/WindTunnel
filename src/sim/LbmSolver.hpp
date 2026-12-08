@@ -5,6 +5,7 @@
 #include "vulkan/VulkanContext.hpp"
 
 #include <glm/vec2.hpp>
+#include <glm/vec4.hpp>
 #include <array>
 #include <cstdint>
 
@@ -27,8 +28,14 @@ public:
     // Records LBM sub-steps, force reduction, and macro/smoke computation into cmd.
     void recordStep(VkCommandBuffer cmd, uint32_t frameIndex, const SimulationSettings& settings, float refLength);
 
+    // Records a 1-pixel readback from macroImg_ at (gridX, gridY) for the Flow Probe tool.
+    void recordProbeReadback(VkCommandBuffer cmd, uint32_t frameIndex, int gridX, int gridY);
+
     // Reads aerodynamic force (Fx, Fy) from the completed frame slot.
     glm::vec2 readForceForFrame(uint32_t frameIndex) const;
+
+    // Reads probed macroscopic cell (ux, uy, deltaRho, curl) from the completed frame slot.
+    glm::vec4 readProbeForFrame(uint32_t frameIndex) const;
 
     // Copies population buffer A to CPU for diagnostics/testing.
     void readbackPopulations(std::vector<float>& outF) const;
@@ -78,6 +85,7 @@ private:
     BufferResource forcePartialBuf_{};
     BufferResource forceTotalBuf_{};
     std::array<BufferResource, kMaxFramesInFlight> forceReadbackBufs_{};
+    std::array<BufferResource, kMaxFramesInFlight> probeReadbackBufs_{};
 
     ImageResource macroImg_{};
     std::array<ImageResource, 2> smokeImg_{};

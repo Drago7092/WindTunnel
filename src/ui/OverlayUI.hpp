@@ -36,9 +36,22 @@ struct UIState {
 struct UIActions {
     bool placeAirfoil = false;
     bool clearDomain = false;
+    bool resetAll = false;
     bool resetFlow = false;
     bool resetTelemetry = false;
     bool resizeGrid = false;
+};
+
+struct ProbeReadout {
+    bool active = false;
+    int gridX = 0;
+    int gridY = 0;
+    float speedMps = 0.0f;
+    float uxMps = 0.0f;
+    float uyMps = 0.0f;
+    float pressurePa = 0.0f;
+    float cp = 0.0f;
+    float deltaRho = 0.0f;
 };
 
 struct TelemetrySnapshot {
@@ -72,7 +85,8 @@ public:
     void clearTelemetry();
 
     UIActions draw(UIState& uiState, SimulationSettings& simSettings,
-                   const TelemetrySnapshot& current, uint32_t gridW, uint32_t gridH);
+                   const TelemetrySnapshot& current, const ProbeReadout& probe,
+                   uint32_t gridW, uint32_t gridH);
     void render(VkCommandBuffer cmd);
 
     bool wantsMouseCapture() const;

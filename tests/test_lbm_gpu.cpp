@@ -124,6 +124,15 @@ void runCase(const wt::VulkanContext& ctx, const char* label, const char* code,
     if (std::string(code) == "2412" && aoa > 0.0f) {
         assert(clMax > 0.2f);
     }
+
+    // Verify 1-pixel Flow Probe readback at inlet (x=4, y=H/2)
+    {
+        VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+        solver.recordProbeReadback(cmd, 0, 4, static_cast<int>(H / 2));
+        ctx.endSingleTimeCommands(cmd);
+        glm::vec4 probe = solver.readProbeForFrame(0);
+        assert(std::abs(probe.x - u0) < 0.02f * u0 + 0.005f);
+    }
 }
 
 } // namespace

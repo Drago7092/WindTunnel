@@ -15,7 +15,8 @@ enum class VisualizationMode : uint32_t {
 enum class DrawToolMode : uint32_t {
     None = 0,
     Brush = 1,
-    Eraser = 2
+    Eraser = 2,
+    Probe = 3
 };
 
 struct SimulationSettings {

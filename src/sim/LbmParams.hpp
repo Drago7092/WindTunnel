@@ -20,7 +20,7 @@ enum class DrawToolMode : uint32_t {
 
 struct SimulationSettings {
     static constexpr float kMinInletUx = 0.02f;
-    static constexpr float kMaxInletUx = 0.16f;
+    static constexpr float kMaxInletUx = 0.22f;
     static constexpr float kSqrt3 = 1.7320508f;
     static constexpr float kSpeedOfSoundMps = 340.29f; // Sea-level ISA air
 

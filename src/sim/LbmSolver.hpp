@@ -30,6 +30,9 @@ public:
     // Reads aerodynamic force (Fx, Fy) from the completed frame slot.
     glm::vec2 readForceForFrame(uint32_t frameIndex) const;
 
+    // Copies population buffer A to CPU for diagnostics/testing.
+    void readbackPopulations(std::vector<float>& outF) const;
+
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
     uint64_t totalSteps() const { return stepCount_; }

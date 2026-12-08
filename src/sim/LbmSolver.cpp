@@ -195,7 +195,8 @@ void LbmSolver::allocateGridResources(uint32_t width, uint32_t height) {
     numReduceGroups_ = static_cast<uint32_t>((cells + 255) / 256);
 
     const VkMemoryPropertyFlags devLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    ctx_.createBuffer(cells * 9 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, devLocal, popBufA_);
+    ctx_.createBuffer(cells * 9 * sizeof(float),
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, devLocal, popBufA_);
     ctx_.createBuffer(cells * 9 * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, devLocal, popBufB_);
     ctx_.createBuffer(cells * sizeof(uint32_t),
                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, devLocal, solidMaskBuf_);
@@ -532,6 +533,25 @@ glm::vec2 LbmSolver::readForceForFrame(uint32_t frameIndex) const {
     const float* data = static_cast<const float*>(forceReadbackBufs_[frameIndex].mapped);
     const float denom = static_cast<float>(std::max(1u, frameSubstepCounts_[frameIndex]));
     return glm::vec2(data[0], data[1]) / denom;
+}
+
+void LbmSolver::readbackPopulations(std::vector<float>& outF) const {
+    ctx_.waitIdle();
+    const VkDeviceSize byteSize = popBufA_.size;
+    outF.resize(byteSize / sizeof(float));
+
+    BufferResource staging;
+    ctx_.createBuffer(byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      staging, true);
+
+    VkCommandBuffer cmd = ctx_.beginSingleTimeCommands();
+    VkBufferCopy copy{0, 0, byteSize};
+    vkCmdCopyBuffer(cmd, popBufA_.buffer, staging.buffer, 1, &copy);
+    ctx_.endSingleTimeCommands(cmd);
+
+    std::memcpy(outF.data(), staging.mapped, static_cast<size_t>(byteSize));
+    ctx_.destroyBuffer(staging);
 }
 
 } // namespace wt

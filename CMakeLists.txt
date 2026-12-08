@@ -176,4 +176,19 @@ if(WINDTUNNEL_BUILD_TESTS)
     add_executable(test_mrt_bouzidi tests/test_mrt_bouzidi.cpp)
     target_link_libraries(test_mrt_bouzidi PRIVATE windtunnel_core glm::glm)
     add_test(NAME MrtAndBouzidiTests COMMAND test_mrt_bouzidi)
+
+    add_executable(test_lbm_gpu
+        tests/test_lbm_gpu.cpp
+        src/vulkan/VulkanContext.cpp
+        src/sim/LbmSolver.cpp
+    )
+    add_dependencies(test_lbm_gpu WindTunnelShaders)
+    target_include_directories(test_lbm_gpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_lbm_gpu PRIVATE windtunnel_core glfw glm::glm Vulkan::Vulkan)
+    target_compile_definitions(test_lbm_gpu PRIVATE
+        GLM_FORCE_RADIANS
+        GLM_FORCE_DEPTH_ZERO_TO_ONE
+        WINDTUNNEL_SHADER_DIR="${SHADER_OUTPUT_DIR}"
+    )
+    add_test(NAME LbmGpuStabilityTests COMMAND test_lbm_gpu)
 endif()

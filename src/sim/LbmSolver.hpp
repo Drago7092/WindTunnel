@@ -37,6 +37,9 @@ public:
     // Reads probed macroscopic cell (ux, uy, deltaRho, curl) from the completed frame slot.
     glm::vec4 readProbeForFrame(uint32_t frameIndex) const;
 
+    // Reads interpolated far-field static pressure reference deltaRho_ref for gauge pressure / Cp.
+    float readProbeDeltaRhoRefForFrame(uint32_t frameIndex, float xNorm) const;
+
     // Copies population buffer A to CPU for diagnostics/testing.
     void readbackPopulations(std::vector<float>& outF) const;
 

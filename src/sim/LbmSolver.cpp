@@ -215,10 +215,10 @@ void LbmSolver::allocateGridResources(uint32_t width, uint32_t height) {
         std::memset(rb.mapped, 0, 2 * sizeof(float));
     }
     for (auto& pb : probeReadbackBufs_) {
-        ctx_.createBuffer(4 * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        ctx_.createBuffer(20 * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                           pb, true);
-        std::memset(pb.mapped, 0, 4 * sizeof(float));
+        std::memset(pb.mapped, 0, 20 * sizeof(float));
     }
 
     ctx_.createImage2D(width_, height_, VK_FORMAT_R32G32B32A32_SFLOAT,
@@ -451,7 +451,7 @@ void LbmSolver::resetFlow(const SimulationSettings& settings, float refLength, b
         std::memset(rb.mapped, 0, 2 * sizeof(float));
     }
     for (auto& pb : probeReadbackBufs_) {
-        std::memset(pb.mapped, 0, 4 * sizeof(float));
+        std::memset(pb.mapped, 0, 20 * sizeof(float));
     }
 
     const float sNu = settings.computeSNu(refLength);
@@ -594,6 +594,10 @@ void LbmSolver::recordStep(VkCommandBuffer cmd, uint32_t frameIndex,
 void LbmSolver::recordProbeReadback(VkCommandBuffer cmd, uint32_t frameIndex, int gridX, int gridY) {
     const uint32_t px = static_cast<uint32_t>(std::clamp(gridX, 0, static_cast<int>(width_) - 1));
     const uint32_t py = static_cast<uint32_t>(std::clamp(gridY, 0, static_cast<int>(height_) - 1));
+    const uint32_t refUpX = std::min(static_cast<uint32_t>(0.06f * width_), width_ - 1);
+    const uint32_t refDnX = std::min(static_cast<uint32_t>(0.94f * width_), width_ - 1);
+    const uint32_t refY0 = std::min(24u, height_ - 1);
+    const uint32_t refY1 = (height_ > 25u) ? (height_ - 25u) : 0u;
 
     ctx_.transitionImageLayout(cmd, macroImg_.image,
                                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -602,15 +606,27 @@ void LbmSolver::recordProbeReadback(VkCommandBuffer cmd, uint32_t frameIndex, in
                                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
                                VK_ACCESS_TRANSFER_READ_BIT);
 
-    VkBufferImageCopy region{};
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.mipLevel = 0;
-    region.imageSubresource.baseArrayLayer = 0;
-    region.imageSubresource.layerCount = 1;
-    region.imageOffset = {static_cast<int32_t>(px), static_cast<int32_t>(py), 0};
-    region.imageExtent = {1, 1, 1};
+    std::array<VkBufferImageCopy, 5> regions{};
+    auto makeRegion = [](uint32_t x, uint32_t y, VkDeviceSize offset) {
+        VkBufferImageCopy r{};
+        r.bufferOffset = offset;
+        r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        r.imageSubresource.mipLevel = 0;
+        r.imageSubresource.baseArrayLayer = 0;
+        r.imageSubresource.layerCount = 1;
+        r.imageOffset = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
+        r.imageExtent = {1, 1, 1};
+        return r;
+    };
+    regions[0] = makeRegion(px, py, 0);
+    regions[1] = makeRegion(refUpX, refY0, 4 * sizeof(float));
+    regions[2] = makeRegion(refUpX, refY1, 8 * sizeof(float));
+    regions[3] = makeRegion(refDnX, refY0, 12 * sizeof(float));
+    regions[4] = makeRegion(refDnX, refY1, 16 * sizeof(float));
+
     vkCmdCopyImageToBuffer(cmd, macroImg_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           probeReadbackBufs_[frameIndex].buffer, 1, &region);
+                           probeReadbackBufs_[frameIndex].buffer,
+                           static_cast<uint32_t>(regions.size()), regions.data());
 
     ctx_.transitionImageLayout(cmd, macroImg_.image,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -629,6 +645,15 @@ glm::vec2 LbmSolver::readForceForFrame(uint32_t frameIndex) const {
 glm::vec4 LbmSolver::readProbeForFrame(uint32_t frameIndex) const {
     const float* data = static_cast<const float*>(probeReadbackBufs_[frameIndex].mapped);
     return glm::vec4(data[0], data[1], data[2], data[3]);
+}
+
+float LbmSolver::readProbeDeltaRhoRefForFrame(uint32_t frameIndex, float xNorm) const {
+    const float* data = static_cast<const float*>(probeReadbackBufs_[frameIndex].mapped);
+    const float pUp = 0.5f * (data[6] + data[10]);
+    const float pDn = 0.5f * (data[14] + data[18]);
+    const float t = std::clamp((xNorm - 0.20f) / (0.72f - 0.20f), 0.0f, 1.0f);
+    const float s = t * t * (3.0f - 2.0f * t);
+    return pUp + (pDn - pUp) * s;
 }
 
 void LbmSolver::readbackPopulations(std::vector<float>& outF) const {

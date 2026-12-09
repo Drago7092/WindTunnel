@@ -30,11 +30,12 @@ private:
     struct FrameSync {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkSemaphore imageAvailable = VK_NULL_HANDLE;
-        VkSemaphore renderFinished = VK_NULL_HANDLE;
         VkFence inFlight = VK_NULL_HANDLE;
     };
 
     void initSyncObjects();
+    void initRenderFinishedSemaphores();
+    void destroyRenderFinishedSemaphores();
     void destroySyncObjects();
     void recreateSwapchain();
     void applyAirfoil();
@@ -54,6 +55,7 @@ private:
     std::unique_ptr<OverlayUI> ui_;
 
     std::array<FrameSync, LbmSolver::kMaxFramesInFlight> frames_{};
+    std::vector<VkSemaphore> renderFinishedSemaphores_;
     uint32_t currentFrame_ = 0;
 
     UIState uiState_{};

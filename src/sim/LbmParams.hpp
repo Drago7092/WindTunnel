@@ -29,7 +29,7 @@ struct SimulationSettings {
 
     float inletSpeedMps = 50.0f;    // Physical wind-tunnel airspeed (m/s)
     float inletUx = 0.035f + (0.20f - 0.035f) * ((50.0f - 5.0f) / 195.0f);
-    float reynoldsNumber = 2000.0f; // Re = u0 * L_ref / nu
+    float reynoldsNumber = 2000.0f;   // Re = u0 * L_ref / nu
     int substepsPerFrame = 20;      // LBM iterations per rendered frame (10..50)
     float forceEmaAlpha = 0.10f;    // EMA smoothing factor for CL/CD (lower = smoother)
     bool paused = false;

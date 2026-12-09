@@ -119,7 +119,7 @@ void main() {
 
     // Gentle smooth non-reflecting pressure damping in outer border sponge (preserve shear velocity)
     if (spongeAcoustic > 0.0) {
-        float damp = spongeOut * 0.02 + spongeWall * 0.03;
+        float damp = spongeOut * 0.04 + spongeWall * 0.03;
         rho = mix(rho, 1.0, damp);
         jy = mix(jy, 0.0, spongeWall * 0.03);
         j2 = jx * jx + jy * jy;

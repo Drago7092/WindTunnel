@@ -294,10 +294,6 @@ void VulkanContext::createLogicalDevice() {
     createInfo.pEnabledFeatures = &deviceFeatures;
     createInfo.enabledExtensionCount = static_cast<uint32_t>(kDeviceExtensions.size());
     createInfo.ppEnabledExtensionNames = kDeviceExtensions.data();
-    if (validationEnabled_) {
-        createInfo.enabledLayerCount = static_cast<uint32_t>(kValidationLayers.size());
-        createInfo.ppEnabledLayerNames = kValidationLayers.data();
-    }
 
     WT_VK_CHECK(vkCreateDevice(physicalDevice_, &createInfo, nullptr, &device_));
     vkGetDeviceQueue(device_, queueFamilies_.graphics, 0, &graphicsQueue_);

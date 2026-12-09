@@ -104,21 +104,40 @@ void Application::initSyncObjects() {
     for (auto& f : frames_) {
         WT_VK_CHECK(vkAllocateCommandBuffers(ctx_->device(), &allocInfo, &f.cmd));
         WT_VK_CHECK(vkCreateSemaphore(ctx_->device(), &semInfo, nullptr, &f.imageAvailable));
-        WT_VK_CHECK(vkCreateSemaphore(ctx_->device(), &semInfo, nullptr, &f.renderFinished));
         WT_VK_CHECK(vkCreateFence(ctx_->device(), &fenceInfo, nullptr, &f.inFlight));
     }
+    initRenderFinishedSemaphores();
+}
+
+void Application::initRenderFinishedSemaphores() {
+    VkSemaphoreCreateInfo semInfo{};
+    semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    renderFinishedSemaphores_.resize(swapchain_->imageCount(), VK_NULL_HANDLE);
+    for (VkSemaphore& sem : renderFinishedSemaphores_) {
+        WT_VK_CHECK(vkCreateSemaphore(ctx_->device(), &semInfo, nullptr, &sem));
+    }
+}
+
+void Application::destroyRenderFinishedSemaphores() {
+    if (!ctx_) {
+        return;
+    }
+    for (VkSemaphore sem : renderFinishedSemaphores_) {
+        if (sem != VK_NULL_HANDLE) {
+            vkDestroySemaphore(ctx_->device(), sem, nullptr);
+        }
+    }
+    renderFinishedSemaphores_.clear();
 }
 
 void Application::destroySyncObjects() {
     if (!ctx_) {
         return;
     }
+    destroyRenderFinishedSemaphores();
     for (auto& f : frames_) {
         if (f.inFlight != VK_NULL_HANDLE) {
             vkDestroyFence(ctx_->device(), f.inFlight, nullptr);
-        }
-        if (f.renderFinished != VK_NULL_HANDLE) {
-            vkDestroySemaphore(ctx_->device(), f.renderFinished, nullptr);
         }
         if (f.imageAvailable != VK_NULL_HANDLE) {
             vkDestroySemaphore(ctx_->device(), f.imageAvailable, nullptr);
@@ -135,6 +154,8 @@ void Application::recreateSwapchain() {
         glfwWaitEvents();
     }
     swapchain_->recreate(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    destroyRenderFinishedSemaphores();
+    initRenderFinishedSemaphores();
 }
 
 void Application::applyAirfoil() {
@@ -218,15 +239,23 @@ void Application::handleMouseDrawing(const glm::vec4& viewportRect) {
 
 void Application::run() {
     auto lastTime = std::chrono::steady_clock::now();
-    float smoothedFps = 60.0f;
+    float displayedFps = 60.0f;
+    float fpsElapsed = 0.0f;
+    uint32_t fpsFrameCount = 0;
 
     while (!glfwWindowShouldClose(window_)) {
         glfwPollEvents();
 
         auto now = std::chrono::steady_clock::now();
-        const float dt = std::max(std::chrono::duration<float>(now - lastTime).count(), 1e-4f);
+        const float dt = std::max(std::chrono::duration<float>(now - lastTime).count(), 1e-5f);
         lastTime = now;
-        smoothedFps = 0.9f * smoothedFps + 0.1f * (1.0f / dt);
+        ++fpsFrameCount;
+        fpsElapsed += dt;
+        if (fpsElapsed >= 0.5f) {
+            displayedFps = static_cast<float>(fpsFrameCount) / fpsElapsed;
+            fpsFrameCount = 0;
+            fpsElapsed = 0.0f;
+        }
 
         FrameSync& frame = frames_[currentFrame_];
         WT_VK_CHECK(vkWaitForFences(ctx_->device(), 1, &frame.inFlight, VK_TRUE, UINT64_MAX));
@@ -274,11 +303,11 @@ void Application::run() {
         telemetry.latticeMach = simSettings_.latticeMach();
         telemetry.nu = simSettings_.computeViscosity(activeRefLength_);
         telemetry.tauNu = simSettings_.computeTauNu(activeRefLength_);
-        telemetry.fps = smoothedFps;
+        telemetry.fps = displayedFps;
         telemetry.mlups = simSettings_.paused
             ? 0.0f
             : (static_cast<float>(solver_->width()) * solver_->height() *
-               static_cast<float>(simSettings_.substepsPerFrame) * smoothedFps) / 1e6f;
+               static_cast<float>(simSettings_.substepsPerFrame) * displayedFps) / 1e6f;
         telemetry.totalSteps = solver_->totalSteps();
 
         if (!simSettings_.paused && solver_->totalSteps() > 0) {
@@ -296,11 +325,27 @@ void Application::run() {
         ProbeReadout probe{};
         if (probeActive) {
             const glm::vec4 rawProbe = solver_->readProbeForFrame(currentFrame_);
+            const uint32_t w = sdfGrid_->width();
+            const uint32_t h = sdfGrid_->height();
+            const uint32_t yBot = std::min(24u, h - 1);
+            const uint32_t yTop = (h > 25u) ? (h - 25u) : 0u;
+            bool openTunnel = true;
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t sx = static_cast<uint32_t>((0.25f + 0.15f * k) * static_cast<float>(w));
+                if (sdfGrid_->sdf()[static_cast<size_t>(yBot) * w + sx] <= 1.0f ||
+                    sdfGrid_->sdf()[static_cast<size_t>(yTop) * w + sx] <= 1.0f) {
+                    openTunnel = false;
+                    break;
+                }
+            }
+            const float xNorm = std::clamp(currGridPos_.x / static_cast<float>(std::max(w, 1u)), 0.0f, 1.0f);
+            const float deltaRhoRef = openTunnel ? solver_->readProbeDeltaRhoRefForFrame(currentFrame_, xNorm) : 0.0f;
+            const float relDeltaRho = rawProbe.z - deltaRhoRef;
             const float inletMps = simSettings_.speedMetersPerSecond();
             const float scaleMps = inletMps / std::max(simSettings_.inletUx, 1e-5f);
             const float uxMps = rawProbe.x * scaleMps;
             const float uyMps = rawProbe.y * scaleMps;
-            const float cp = (2.0f * rawProbe.z) /
+            const float cp = (2.0f * relDeltaRho) /
                              (3.0f * std::max(simSettings_.inletUx * simSettings_.inletUx, 1e-6f));
 
             probe.active = true;
@@ -311,7 +356,7 @@ void Application::run() {
             probe.speedMps = std::hypot(uxMps, uyMps);
             probe.cp = cp;
             probe.pressurePa = 0.5f * 1.225f * inletMps * inletMps * cp;
-            probe.deltaRho = rawProbe.z;
+            probe.deltaRho = relDeltaRho;
         }
 
         const UIActions actions = ui_->draw(uiState_, simSettings_, telemetry, probe,
@@ -410,6 +455,8 @@ void Application::run() {
         vkCmdEndRenderPass(frame.cmd);
         WT_VK_CHECK(vkEndCommandBuffer(frame.cmd));
 
+        VkSemaphore renderFinished = renderFinishedSemaphores_[imageIndex];
+
         VkPipelineStageFlags waitStages[] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
         VkSubmitInfo submitInfo{};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -419,13 +466,13 @@ void Application::run() {
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &frame.cmd;
         submitInfo.signalSemaphoreCount = 1;
-        submitInfo.pSignalSemaphores = &frame.renderFinished;
+        submitInfo.pSignalSemaphores = &renderFinished;
         WT_VK_CHECK(vkQueueSubmit(ctx_->graphicsQueue(), 1, &submitInfo, frame.inFlight));
 
         VkPresentInfoKHR presentInfo{};
         presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         presentInfo.waitSemaphoreCount = 1;
-        presentInfo.pWaitSemaphores = &frame.renderFinished;
+        presentInfo.pWaitSemaphores = &renderFinished;
         VkSwapchainKHR sc = swapchain_->handle();
         presentInfo.swapchainCount = 1;
         presentInfo.pSwapchains = &sc;

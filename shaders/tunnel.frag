@@ -37,12 +37,24 @@ vec3 colormapTurbo(float t) {
     ), 0.0, 1.0);
 }
 
-// Diverging Cool-Dark-Warm colormap for vorticity & pressure fluctuation
+// Diverging Cool-Dark-Warm colormap for vorticity
 vec3 colormapDiverging(float t) {
     float s = clamp(t, -1.0, 1.0);
     vec3 negColor = vec3(0.10, 0.48, 0.95);
     vec3 midColor = vec3(0.08, 0.09, 0.12);
     vec3 posColor = vec3(0.96, 0.30, 0.14);
+    if (s < 0.0) {
+        return mix(midColor, negColor, -s);
+    }
+    return mix(midColor, posColor, s);
+}
+
+// High-contrast Cool-Slate-Warm colormap for Cp pressure field
+vec3 colormapPressure(float t) {
+    float s = clamp(t, -1.0, 1.0);
+    vec3 negColor = vec3(0.12, 0.55, 1.00);
+    vec3 midColor = vec3(0.11, 0.12, 0.15);
+    vec3 posColor = vec3(1.00, 0.34, 0.16);
     if (s < 0.0) {
         return mix(midColor, negColor, -s);
     }
@@ -72,8 +84,49 @@ void main() {
         float vort = macro.w / max(pc.inletUx * 0.12 * pc.colorScale, 1e-5);
         col = colormapDiverging(vort);
     } else if (pc.visMode == 2u) {
-        float dp = macro.z / max(pc.inletUx * pc.inletUx * 1.5 * pc.colorScale, 1e-5);
-        col = colormapDiverging(dp);
+        // Subtract smooth 1D far-field channel baseline (upstream -> downstream) when tunnel
+        // top/bottom walls are unobstructed fluid, preserving full 2D pressure domes around the airfoil
+        // and falling back to 0.0 for sealed nozzle/Venturi geometry.
+        float yBot = min(24.0, 0.25 * max(pc.gridSize.y, 1.0)) / max(pc.gridSize.y, 1.0);
+        float yTop = 1.0 - yBot;
+        float wallMinSdf = 100.0;
+        for (int k = 0; k < 4; ++k) {
+            float sx = 0.25 + 0.15 * float(k);
+            wallMinSdf = min(wallMinSdf, texture(sdfTex, vec2(sx, yBot)).r);
+            wallMinSdf = min(wallMinSdf, texture(sdfTex, vec2(sx, yTop)).r);
+        }
+
+        float deltaRhoRef = 0.0;
+        if (wallMinSdf > 1.0) {
+            float upSum = 0.0;
+            float upW = 0.0;
+            float dnSum = 0.0;
+            float dnW = 0.0;
+            for (int k = -1; k <= 1; ++k) {
+                float sxUp = 0.06 + 0.015 * float(k);
+                float wbUp = step(0.5, texture(sdfTex, vec2(sxUp, yBot)).r);
+                float wtUp = step(0.5, texture(sdfTex, vec2(sxUp, yTop)).r);
+                upSum += texture(macroTex, vec2(sxUp, yBot)).z * wbUp +
+                         texture(macroTex, vec2(sxUp, yTop)).z * wtUp;
+                upW += wbUp + wtUp;
+
+                float sxDn = 0.94 + 0.015 * float(k);
+                float wbDn = step(0.5, texture(sdfTex, vec2(sxDn, yBot)).r);
+                float wtDn = step(0.5, texture(sdfTex, vec2(sxDn, yTop)).r);
+                dnSum += texture(macroTex, vec2(sxDn, yBot)).z * wbDn +
+                         texture(macroTex, vec2(sxDn, yTop)).z * wtDn;
+                dnW += wbDn + wtDn;
+            }
+            float pUp = (upW > 0.5) ? (upSum / upW) : 0.0;
+            float pDn = (dnW > 0.5) ? (dnSum / dnW) : 0.0;
+            deltaRhoRef = mix(pUp, pDn, smoothstep(0.20, 0.72, simUV.x));
+        }
+
+        float cp = (2.0 * (macro.z - deltaRhoRef)) / max(3.0 * pc.inletUx * pc.inletUx, 1e-5);
+        float s = clamp(cp / max(0.55 * pc.colorScale, 0.1), -1.0, 1.0);
+        float mask = smoothstep(0.012, 0.045, abs(s));
+        float shaped = sign(s) * pow(abs(s), 0.78) * mask;
+        col = colormapPressure(shaped);
     } else {
         float speed = length(macro.xy) / max(pc.inletUx * 1.6, 1e-4);
         vec3 bg = mix(vec3(0.05, 0.07, 0.11), vec3(0.09, 0.14, 0.22), clamp(speed, 0.0, 1.0));

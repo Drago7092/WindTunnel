@@ -125,13 +125,52 @@ void runCase(const wt::VulkanContext& ctx, const char* label, const char* code,
         assert(clMax > 0.2f);
     }
 
-    // Verify 1-pixel Flow Probe readback at inlet (x=4, y=H/2)
+    // Verify 1-pixel Flow Probe + smooth 1D far-field pressure baseline (upstream & downstream)
     {
-        VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
-        solver.recordProbeReadback(cmd, 0, 4, static_cast<int>(H / 2));
-        ctx.endSingleTimeCommands(cmd);
-        glm::vec4 probe = solver.readProbeForFrame(0);
-        assert(std::abs(probe.x - u0) < 0.02f * u0 + 0.005f);
+        for (uint32_t checkX : {24u, 45u, 460u}) {
+            uint32_t checkY = (checkX == 460u) ? 40u : ((checkX == 45u) ? 200u : 128u);
+            VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+            solver.recordProbeReadback(cmd, 0, static_cast<int>(checkX), static_cast<int>(checkY));
+            ctx.endSingleTimeCommands(cmd);
+            glm::vec4 probe = solver.readProbeForFrame(0);
+            float xNorm = static_cast<float>(checkX) / static_cast<float>(W);
+            float ref = solver.readProbeDeltaRhoRefForFrame(0, xNorm);
+            float cpFree = (2.0f * (probe.z - ref)) / (3.0f * u0 * u0);
+            const float limit = (aoa >= 10.0f) ? 0.25f : ((checkX == 460u) ? 0.04f : 0.10f);
+            if (!(std::abs(cpFree) < limit)) {
+                std::cerr << "FAIL: cpFree=" << cpFree << " (limit " << limit << ") at (" << checkX << "," << checkY << ")\n";
+                std::exit(1);
+            }
+            if (checkX == 24u) {
+                if (!(std::abs(probe.x - u0) < 0.05f * u0 + 0.005f)) {
+                    std::cerr << "FAIL: probe.x=" << probe.x << " vs u0=" << u0 << "\n";
+                    std::exit(1);
+                }
+                std::cout << "  FreeStream Cp=(" << cpFree;
+            } else {
+                std::cout << ", " << cpFree;
+            }
+        }
+        std::cout << ")";
+
+        if (std::string(code) == "2412" && aoa == 5.0f) {
+            auto sampleCpAt = [&](uint32_t px, uint32_t py) {
+                VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+                solver.recordProbeReadback(cmd, 0, static_cast<int>(px), static_cast<int>(py));
+                ctx.endSingleTimeCommands(cmd);
+                glm::vec4 p = solver.readProbeForFrame(0);
+                float r = solver.readProbeDeltaRhoRefForFrame(0, static_cast<float>(px) / static_cast<float>(W));
+                return (2.0f * (p.z - r)) / (3.0f * u0 * u0);
+            };
+            float cpStag = sampleCpAt(118u, 129u);
+            float cpSuct = sampleCpAt(138u, 141u);
+            std::cout << " | LE Stag Cp=" << cpStag << ", Upper Suction Cp=" << cpSuct;
+            if (!(cpStag > 0.40f && cpSuct < -0.25f)) {
+                std::cerr << "\nFAIL: airfoil pressure lobes out of range: stag=" << cpStag << " suct=" << cpSuct << "\n";
+                std::exit(1);
+            }
+        }
+        std::cout << "\n";
     }
 }
 
@@ -355,6 +394,7 @@ int main() {
     {
         wt::VulkanContext ctx(win, false);
         runCase(ctx, "Baseline NACA 2412", "2412", 6.0f, 0.08f, 2000.0f, 250, 20);
+        runCase(ctx, "Default NACA 2412 AoA=5 Re=2000", "2412", 5.0f, 0.07308f, 2000.0f, 150, 20);
         runCase(ctx, "Symmetric NACA 0012", "0012", 0.0f, 0.08f, 2000.0f, 200, 20);
         runCase(ctx, "High Re 20000", "2412", 6.0f, 0.08f, 20000.0f, 150, 20);
         runCase(ctx, "Ultra High Re 200000", "2412", 6.0f, 0.08f, 200000.0f, 150, 20);

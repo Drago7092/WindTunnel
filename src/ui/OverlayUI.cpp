@@ -151,7 +151,18 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
         }
     }
 
-    if (ImGui::CollapsingHeader("Flow Controls", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Flow", ImGuiTreeNodeFlags_DefaultOpen)) {
+        float speedMps = simSettings.speedMetersPerSecond();
+        if (ImGui::SliderFloat("Inlet Speed", &speedMps,
+                               SimulationSettings::kMinSpeedMps,
+                               SimulationSettings::kMaxSpeedMps, "%.1f m/s")) {
+            simSettings.setSpeedMetersPerSecond(speedMps);
+        }
+        ImGui::SliderFloat("Reynolds Re", &simSettings.reynoldsNumber, 100.0f, 1000000.0f, "%.0f",
+                           ImGuiSliderFlags_Logarithmic);
+    }
+
+    if (ImGui::CollapsingHeader("Simulation", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (ImGui::Button(simSettings.paused ? "Play" : "Pause", ImVec2(150.0f, 0.0f))) {
             simSettings.paused = !simSettings.paused;
         }
@@ -160,14 +171,6 @@ UIActions OverlayUI::draw(UIState& uiState, SimulationSettings& simSettings,
             actions.resetFlow = true;
         }
 
-        float speedMps = simSettings.speedMetersPerSecond();
-        if (ImGui::SliderFloat("Inlet Speed", &speedMps,
-                               SimulationSettings::kMinSpeedMps,
-                               SimulationSettings::kMaxSpeedMps, "%.1f m/s")) {
-            simSettings.setSpeedMetersPerSecond(speedMps);
-        }
-        ImGui::SliderFloat("Reynolds Re", &simSettings.reynoldsNumber, 100.0f, 200000.0f, "%.0f",
-                           ImGuiSliderFlags_Logarithmic);
         ImGui::SliderInt("Sub-steps / Frame", &simSettings.substepsPerFrame, 10, 50);
         ImGui::SliderFloat("Force Smoothing", &simSettings.forceEmaAlpha, 0.02f, 1.0f, "%.2f");
         if (ImGui::IsItemHovered()) {

@@ -8,7 +8,16 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <numbers>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace wt {
 
@@ -21,22 +30,197 @@ constexpr std::array<std::pair<uint32_t, uint32_t>, 4> kGridPresets = {{
     {1920, 1080}
 }};
 
+std::vector<std::string> getCommandLineArgs() {
+    std::vector<std::string> args;
+#ifdef _WIN32
+    if (__argc > 0 && __argv != nullptr) {
+        args.reserve(static_cast<size_t>(__argc));
+        for (int i = 0; i < __argc; ++i) {
+            if (__argv[i] != nullptr) {
+                args.emplace_back(__argv[i]);
+            }
+        }
+    }
+#elif defined(__linux__)
+    std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);
+    if (cmdline.is_open()) {
+        std::string token;
+        while (std::getline(cmdline, token, '\0')) {
+            args.push_back(token);
+        }
+    }
+#endif
+    return args;
+}
+
+uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) {
+    uint32_t c = crc ^ 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        c ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+        }
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+uint32_t adler32Compute(const uint8_t* data, size_t len) {
+    constexpr uint32_t kMod = 65521u;
+    uint32_t a = 1u;
+    uint32_t b = 0u;
+    for (size_t i = 0; i < len; ++i) {
+        a = (a + data[i]) % kMod;
+        b = (b + a) % kMod;
+    }
+    return (b << 16u) | a;
+}
+
+void appendBE32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void appendPngChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data, size_t len) {
+    appendBE32(out, static_cast<uint32_t>(len));
+    out.insert(out.end(), type, type + 4);
+    if (len > 0 && data != nullptr) {
+        out.insert(out.end(), data, data + len);
+    }
+    uint32_t crc = crc32Update(0u, reinterpret_cast<const uint8_t*>(type), 4);
+    if (len > 0 && data != nullptr) {
+        crc = crc32Update(crc, data, len);
+    }
+    appendBE32(out, crc);
+}
+
+void writeRgbaPng(const std::filesystem::path& path, uint32_t width, uint32_t height,
+                  const std::vector<uint8_t>& rgba) {
+    const size_t rowStride = static_cast<size_t>(width) * 4u;
+    std::vector<uint8_t> raw;
+    raw.reserve(static_cast<size_t>(height) * (1u + rowStride));
+    for (uint32_t y = 0; y < height; ++y) {
+        raw.push_back(0u); // Filter type 0 (None)
+        const uint8_t* rowPtr = rgba.data() + static_cast<size_t>(y) * rowStride;
+        raw.insert(raw.end(), rowPtr, rowPtr + rowStride);
+    }
+
+    // Zlib stream using uncompressed stored deflate blocks
+    std::vector<uint8_t> zlibData;
+    zlibData.reserve(raw.size() + 64u);
+    zlibData.push_back(0x78u); // CMF: deflate, 32K window
+    zlibData.push_back(0x01u); // FLG: no dict, fastest
+
+    size_t offset = 0;
+    while (offset < raw.size()) {
+        const size_t chunkLen = std::min<size_t>(65535u, raw.size() - offset);
+        const uint8_t bfinal = (offset + chunkLen >= raw.size()) ? 0x01u : 0x00u;
+        zlibData.push_back(bfinal);
+        const uint16_t len16 = static_cast<uint16_t>(chunkLen);
+        const uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zlibData.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        zlibData.push_back(static_cast<uint8_t>((len16 >> 8u) & 0xFFu));
+        zlibData.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        zlibData.push_back(static_cast<uint8_t>((nlen16 >> 8u) & 0xFFu));
+        zlibData.insert(zlibData.end(), raw.data() + offset, raw.data() + offset + chunkLen);
+        offset += chunkLen;
+    }
+    appendBE32(zlibData, adler32Compute(raw.data(), raw.size()));
+
+    std::vector<uint8_t> png;
+    png.reserve(zlibData.size() + 128u);
+    const std::array<uint8_t, 8> sig = {137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u};
+    png.insert(png.end(), sig.begin(), sig.end());
+
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(13u);
+    appendBE32(ihdr, width);
+    appendBE32(ihdr, height);
+    ihdr.push_back(8u); // bit depth
+    ihdr.push_back(6u); // color type: RGBA
+    ihdr.push_back(0u); // compression
+    ihdr.push_back(0u); // filter
+    ihdr.push_back(0u); // interlace
+    appendPngChunk(png, "IHDR", ihdr.data(), ihdr.size());
+    appendPngChunk(png, "IDAT", zlibData.data(), zlibData.size());
+    appendPngChunk(png, "IEND", nullptr, 0);
+
+    std::ofstream file(path, std::ios::binary);
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open output PNG for writing: " + path.string());
+    }
+    file.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    if (!file.good()) {
+        throw std::runtime_error("Failed writing PNG bytes to: " + path.string());
+    }
+}
+
+struct ImagePixelStats {
+    double minLuma = 255.0;
+    double maxLuma = 0.0;
+    double meanLuma = 0.0;
+    double stdDevLuma = 0.0;
+};
+
+ImagePixelStats computePixelStats(const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height) {
+    ImagePixelStats stats;
+    const size_t count = static_cast<size_t>(width) * height;
+    if (count == 0) {
+        return stats;
+    }
+    double sum = 0.0;
+    double sumSq = 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        const double r = static_cast<double>(rgba[i * 4u + 0u]);
+        const double g = static_cast<double>(rgba[i * 4u + 1u]);
+        const double b = static_cast<double>(rgba[i * 4u + 2u]);
+        const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        stats.minLuma = std::min(stats.minLuma, luma);
+        stats.maxLuma = std::max(stats.maxLuma, luma);
+        sum += luma;
+        sumSq += luma * luma;
+    }
+    stats.meanLuma = sum / static_cast<double>(count);
+    const double var = std::max(0.0, (sumSq / static_cast<double>(count)) - stats.meanLuma * stats.meanLuma);
+    stats.stdDevLuma = std::sqrt(var);
+    return stats;
+}
+
 } // namespace
 
 Application::Application() {
+    const std::vector<std::string> args = getCommandLineArgs();
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string& arg = args[i];
+        if (arg == "--headless-verify" && i + 1 < args.size()) {
+            headlessVerify_ = true;
+            headlessOutDir_ = args[++i];
+        } else if (arg.rfind("--headless-verify=", 0) == 0) {
+            headlessVerify_ = true;
+            headlessOutDir_ = arg.substr(std::strlen("--headless-verify="));
+        } else if (arg == "--steps" && i + 1 < args.size()) {
+            headlessSteps_ = static_cast<uint32_t>(std::max(10, std::atoi(args[++i].c_str())));
+        }
+    }
+
     if (!glfwInit()) {
         throw std::runtime_error("Failed to initialize GLFW.");
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+    if (headlessVerify_) {
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    }
 
-    window_ = glfwCreateWindow(1600, 900, "Vulkan 2D Aerodynamics Wind Tunnel (D2Q9 MRT + Bouzidi)", nullptr, nullptr);
+    window_ = glfwCreateWindow(1600, 900, "Vulkan 2D Aerodynamics Wind Tunnel (D2Q9 Cumulant + Bouzidi)", nullptr, nullptr);
     if (!window_) {
         glfwTerminate();
         throw std::runtime_error("Failed to create GLFW window.");
     }
     glfwSetWindowUserPointer(window_, this);
     glfwSetFramebufferSizeCallback(window_, framebufferResizeCallback);
+    glfwSetDropCallback(window_, dropCallback);
 
 #ifdef NDEBUG
     constexpr bool enableValidation = false;
@@ -49,13 +233,16 @@ Application::Application() {
     int fbW = 1600;
     int fbH = 900;
     glfwGetFramebufferSize(window_, &fbW, &fbH);
-    swapchain_ = std::make_unique<Swapchain>(*ctx_, static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
+    swapchain_ = std::make_unique<Swapchain>(*ctx_, static_cast<uint32_t>(std::max(fbW, 1)),
+                                             static_cast<uint32_t>(std::max(fbH, 1)));
 
     const auto [gridW, gridH] = kGridPresets[uiState_.gridPresetIndex];
     sdfGrid_ = std::make_unique<SdfGrid>(gridW, gridH);
     solver_ = std::make_unique<LbmSolver>(*ctx_, gridW, gridH);
     renderer_ = std::make_unique<TunnelRenderer>(*ctx_, *swapchain_, *solver_);
-    ui_ = std::make_unique<OverlayUI>(window_, *ctx_, *swapchain_);
+    if (!headlessVerify_) {
+        ui_ = std::make_unique<OverlayUI>(window_, *ctx_, *swapchain_);
+    }
 
     initSyncObjects();
     applyAirfoil();
@@ -84,6 +271,20 @@ void Application::framebufferResizeCallback(GLFWwindow* window, int /*width*/, i
     auto* app = static_cast<Application*>(glfwGetWindowUserPointer(window));
     if (app) {
         app->framebufferResized_ = true;
+    }
+}
+
+void Application::dropCallback(GLFWwindow* window, int count, const char** paths) {
+    auto* app = static_cast<Application*>(glfwGetWindowUserPointer(window));
+    if (!app || count <= 0 || paths == nullptr) {
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (paths[i] != nullptr) {
+            std::string candidate(paths[i]);
+            app->loadDatAirfoil(candidate);
+            break;
+        }
     }
 }
 
@@ -158,26 +359,85 @@ void Application::recreateSwapchain() {
     initRenderFinishedSemaphores();
 }
 
-void Application::applyAirfoil() {
-    AirfoilSpec spec;
-    spec.code = uiState_.nacaCode;
-    spec.chord = uiState_.chordRatio * static_cast<float>(sdfGrid_->width());
-    spec.aoaDegrees = uiState_.aoaDegrees;
-    spec.center = {
-        uiState_.centerXRatio * static_cast<float>(sdfGrid_->width()),
-        uiState_.centerYRatio * static_cast<float>(sdfGrid_->height())
-    };
-
-    AirfoilResult res = AirfoilGenerator::generate(spec);
-    if (!res.valid) {
-        uiState_.airfoilError = res.errorMessage;
+void Application::loadDatAirfoil(const std::string& filePath) {
+    if (filePath.empty()) {
+        uiState_.airfoilError = "Enter or drop a .dat airfoil file path.";
         return;
     }
 
+    AirfoilResult res = AirfoilGenerator::loadSeligDat(filePath);
+    if (!res.valid || res.polygon.size() < 3) {
+        uiState_.airfoilError = res.errorMessage.empty() ? "Failed to parse .dat airfoil." : res.errorMessage;
+        return;
+    }
+
+    uiState_.loadedUnitDatPolygon = std::move(res.polygon);
+    uiState_.loadedDatName = res.name.empty() ? std::filesystem::path(filePath).filename().string() : res.name;
+    uiState_.useDatAirfoil = true;
+    const size_t copyLen = std::min(filePath.size(), sizeof(uiState_.datFilePath) - 1);
+    std::memcpy(uiState_.datFilePath, filePath.data(), copyLen);
+    uiState_.datFilePath[copyLen] = '\0';
     uiState_.airfoilError.clear();
-    sdfGrid_->setAirfoilPolygon(res.polygon);
-    activeRefLength_ = spec.chord;
-    solver_->uploadGeometry(*sdfGrid_);
+
+    applyAirfoil();
+}
+
+void Application::applyAirfoil() {
+    const float gridW = static_cast<float>(solver_->width());
+    const float gridH = static_cast<float>(solver_->height());
+    const float chord = uiState_.chordRatio * gridW;
+    const glm::vec2 center{
+        uiState_.centerXRatio * gridW,
+        uiState_.centerYRatio * gridH
+    };
+
+    std::vector<glm::vec2> polygon;
+    if (uiState_.useDatAirfoil && uiState_.loadedUnitDatPolygon.size() >= 3) {
+        polygon = AirfoilGenerator::transformPolygon(uiState_.loadedUnitDatPolygon, chord, uiState_.aoaDegrees, center);
+    } else {
+        AirfoilSpec spec;
+        spec.code = uiState_.nacaCode;
+        spec.chord = chord;
+        spec.aoaDegrees = uiState_.aoaDegrees;
+        spec.center = center;
+
+        AirfoilResult res = AirfoilGenerator::generate(spec);
+        if (!res.valid) {
+            uiState_.airfoilError = res.errorMessage;
+            return;
+        }
+        polygon = std::move(res.polygon);
+    }
+
+    uiState_.airfoilError.clear();
+
+    float minX = std::numeric_limits<float>::max();
+    float maxX = std::numeric_limits<float>::lowest();
+    float minY = std::numeric_limits<float>::max();
+    float maxY = std::numeric_limits<float>::lowest();
+    for (const glm::vec2& pt : polygon) {
+        minX = std::min(minX, pt.x);
+        maxX = std::max(maxX, pt.x);
+        minY = std::min(minY, pt.y);
+        maxY = std::max(maxY, pt.y);
+    }
+
+    // Queue GPU SDF + refill asynchronously with zero CPU waitIdle stall
+    solver_->queuePolygonGeometry(polygon, true);
+
+    activeRefLength_ = chord;
+    simSettings_.refCenterX = center.x;
+    simSettings_.refCenterY = center.y;
+    simSettings_.aoaRadians = uiState_.aoaDegrees * (std::numbers::pi_v<float> / 180.0f);
+    simSettings_.chordMinX = minX;
+    simSettings_.chordMaxX = maxX;
+    simSettings_.chordMinY = minY;
+    simSettings_.chordMaxY = maxY;
+    simSettings_.hasAirfoilBounds = true;
+
+    blockageRatio_ = std::clamp((maxY - minY) / std::max(gridH, 1.0f), 0.0f, 1.0f);
+    customWallsModified_ = false;
+    hasBaselineMass_ = false;
 }
 
 glm::vec4 Application::computeViewportRect(uint32_t winW, uint32_t winH) const {
@@ -209,10 +469,13 @@ void Application::handleMouseDrawing(const glm::vec4& viewportRect) {
     const float relX = (normX - viewportRect.x) / viewportRect.z;
     const float relY = (normY - viewportRect.y) / viewportRect.w;
 
+    const float gridW = static_cast<float>(solver_->width());
+    const float gridH = static_cast<float>(solver_->height());
+
     cursorInViewport_ = (relX >= 0.0f && relX <= 1.0f && relY >= 0.0f && relY <= 1.0f);
     currGridPos_ = {
-        relX * static_cast<float>(sdfGrid_->width()),
-        (1.0f - relY) * static_cast<float>(sdfGrid_->height())
+        relX * gridW,
+        (1.0f - relY) * gridH
     };
 
     const bool mouseDown =
@@ -222,22 +485,200 @@ void Application::handleMouseDrawing(const glm::vec4& viewportRect) {
         cursorInViewport_;
 
     if (mouseDown) {
-        if (!isDrawing_) {
+        const bool firstClick = !isDrawing_;
+        if (firstClick) {
             prevGridPos_ = currGridPos_;
             isDrawing_ = true;
         }
-        const bool erase = (uiState_.drawMode == DrawToolMode::Eraser);
-        if (sdfGrid_->applyStroke(prevGridPos_, currGridPos_, uiState_.brushRadius, erase)) {
-            activeRefLength_ = sdfGrid_->estimateReferenceLength();
-            solver_->uploadGeometry(*sdfGrid_);
+        const float moveDist = glm::length(currGridPos_ - prevGridPos_);
+        if (firstClick || moveDist >= 0.25f) {
+            const bool erase = (uiState_.drawMode == DrawToolMode::Eraser);
+            SdfStroke stroke{};
+            stroke.p0 = prevGridPos_;
+            stroke.p1 = currGridPos_;
+            stroke.radius = uiState_.brushRadius;
+            stroke.erase = erase ? 1u : 0u;
+            solver_->queueBrushStrokes({stroke}, true);
+
+            if (currGridPos_.y - uiState_.brushRadius <= 28.0f ||
+                currGridPos_.y + uiState_.brushRadius >= gridH - 28.0f) {
+                customWallsModified_ = true;
+            }
+            simSettings_.refCenterX = 0.5f * gridW;
+            simSettings_.refCenterY = 0.5f * gridH;
+            simSettings_.hasAirfoilBounds = false;
+            hasBaselineMass_ = false;
+            prevGridPos_ = currGridPos_;
         }
-        prevGridPos_ = currGridPos_;
     } else {
         isDrawing_ = false;
     }
 }
 
+float Application::computeStrouhalNumber() const {
+    if (clStepHistory_.size() < 24 || simSettings_.inletUx <= 1e-6f) {
+        return 0.0f;
+    }
+
+    float minCl = std::numeric_limits<float>::max();
+    float maxCl = std::numeric_limits<float>::lowest();
+    double sum = 0.0;
+    for (const auto& [step, cl] : clStepHistory_) {
+        (void)step;
+        minCl = std::min(minCl, cl);
+        maxCl = std::max(maxCl, cl);
+        sum += static_cast<double>(cl);
+    }
+    if ((maxCl - minCl) < 0.005f) {
+        return 0.0f;
+    }
+    const float meanCl = static_cast<float>(sum / static_cast<double>(clStepHistory_.size()));
+
+    std::vector<double> upCrossings;
+    for (size_t i = 1; i < clStepHistory_.size(); ++i) {
+        const float prev = clStepHistory_[i - 1].second - meanCl;
+        const float curr = clStepHistory_[i].second - meanCl;
+        if (prev < 0.0f && curr >= 0.0f) {
+            const float denom = curr - prev;
+            const double frac = (denom > 1e-8f) ? static_cast<double>(-prev / denom) : 0.0;
+            const double s0 = static_cast<double>(clStepHistory_[i - 1].first);
+            const double s1 = static_cast<double>(clStepHistory_[i].first);
+            upCrossings.push_back(s0 + frac * (s1 - s0));
+        }
+    }
+    if (upCrossings.size() < 2) {
+        return 0.0f;
+    }
+
+    const double totalPeriodSteps = upCrossings.back() - upCrossings.front();
+    const double cycles = static_cast<double>(upCrossings.size() - 1);
+    const double avgPeriodSteps = totalPeriodSteps / cycles;
+    if (avgPeriodSteps <= 1.0) {
+        return 0.0f;
+    }
+
+    const double st = static_cast<double>(activeRefLength_) /
+                      (avgPeriodSteps * static_cast<double>(simSettings_.inletUx));
+    if (!std::isfinite(st) || st <= 0.0 || st > 2.0) {
+        return 0.0f;
+    }
+    return static_cast<float>(st);
+}
+
+void Application::runHeadlessVerify() {
+    const std::filesystem::path outDir(headlessOutDir_);
+    std::filesystem::create_directories(outDir);
+
+    // Enable LIC computation during headless warmup so LIC image is populated alongside macro/smoke
+    simSettings_.licOverlay = true;
+    simSettings_.substepsPerFrame = 30;
+    const uint32_t frameSubsteps = static_cast<uint32_t>(simSettings_.substepsPerFrame);
+    const uint32_t numFrames = std::max(1u, (headlessSteps_ + frameSubsteps - 1u) / frameSubsteps);
+
+    float baselineMass = 0.0f;
+    float latestMass = 0.0f;
+    for (uint32_t f = 0; f < numFrames; ++f) {
+        VkCommandBuffer cmd = ctx_->beginSingleTimeCommands();
+        solver_->recordStep(cmd, 0u, simSettings_, activeRefLength_);
+        ctx_->endSingleTimeCommands(cmd);
+
+        const float mass = solver_->readTotalMassForFrame(0u);
+        if (f == 0 && mass > 0.0f) {
+            baselineMass = mass;
+        }
+        latestMass = mass;
+    }
+
+    const glm::vec2 rawForce = solver_->readForceForFrame(0u);
+    const float qDyn = 0.5f * simSettings_.inletUx * simSettings_.inletUx * std::max(activeRefLength_, 1.0f);
+    const float cd = rawForce.x / std::max(qDyn, 1e-7f);
+    const float cl = rawForce.y / std::max(qDyn, 1e-7f);
+    const float massDrift = (baselineMass > 0.0f) ? ((latestMass - baselineMass) / baselineMass) : 0.0f;
+    const float gpuMsPerStep = solver_->readGpuMsPerSubstepForFrame(0u);
+    const float gpuMlups = solver_->readGpuMlupsForFrame(0u);
+    const auto cpProfile = solver_->readCpProfileForFrame(0u);
+    uint32_t validCpBins = 0;
+    for (const auto& s : cpProfile) {
+        if (s.hasUpper != 0u) {
+            if (!std::isfinite(s.cpUpper)) {
+                throw std::runtime_error("Headless verify detected NaN/Inf in cpUpper.");
+            }
+            ++validCpBins;
+        }
+        if (s.hasLower != 0u) {
+            if (!std::isfinite(s.cpLower)) {
+                throw std::runtime_error("Headless verify detected NaN/Inf in cpLower.");
+            }
+            ++validCpBins;
+        }
+    }
+
+    if (!std::isfinite(cl) || !std::isfinite(cd) || !std::isfinite(massDrift)) {
+        throw std::runtime_error("Headless verify detected NaN/Inf in solver telemetry.");
+    }
+
+    std::cout << "[headless-verify] Steps=" << solver_->totalSteps()
+              << " Grid=" << solver_->width() << "x" << solver_->height()
+              << " CL=" << cl << " CD=" << cd
+              << " MassDrift=" << massDrift
+              << " CpSamples=" << validCpBins
+              << " GpuMsPerSubstep=" << gpuMsPerStep
+              << " GpuMLUPS=" << gpuMlups << "\n";
+
+    struct CaptureSpec {
+        const char* filename;
+        VisualizationMode mode;
+    };
+    const std::array<CaptureSpec, 4> captures = {{
+        {"velocity.png", VisualizationMode::VelocityMagnitude},
+        {"vorticity.png", VisualizationMode::Vorticity},
+        {"pressure.png", VisualizationMode::Pressure},
+        {"lic_streamlines.png", VisualizationMode::LicStreamlines}
+    }};
+
+    const uint32_t w = solver_->width();
+    const uint32_t h = solver_->height();
+
+    for (const auto& cap : captures) {
+        RenderPushConstants rpc{};
+        rpc.viewportRect = {0.0f, 0.0f, 1.0f, 1.0f};
+        rpc.gridSize = {static_cast<float>(w), static_cast<float>(h)};
+        rpc.brushGridPos = {0.0f, 0.0f};
+        rpc.brushRadius = 0.0f;
+        rpc.inletUx = simSettings_.inletUx;
+        rpc.colorScale = simSettings_.colorScale;
+        rpc.visMode = static_cast<uint32_t>(cap.mode);
+        rpc.showBrush = 0u;
+        rpc.seqColormap = static_cast<uint32_t>(simSettings_.seqColormap);
+        rpc.divColormap = static_cast<uint32_t>(simSettings_.divColormap);
+        rpc.licOverlay = 0u;
+        rpc.licContrast = simSettings_.licContrast;
+
+        const std::vector<uint8_t> rgba = renderer_->captureOffscreenRgba8(*solver_, w, h, rpc);
+        const ImagePixelStats stats = computePixelStats(rgba, w, h);
+
+        const std::filesystem::path outPath = outDir / cap.filename;
+        writeRgbaPng(outPath, w, h, rgba);
+
+        std::cout << "[headless-verify] Wrote " << outPath.string()
+                  << " (" << w << "x" << h << ")"
+                  << " | meanLuma=" << stats.meanLuma
+                  << " stdDev=" << stats.stdDevLuma
+                  << " min=" << stats.minLuma
+                  << " max=" << stats.maxLuma << "\n";
+
+        if (stats.maxLuma <= stats.minLuma || stats.stdDevLuma < 1.0) {
+            throw std::runtime_error("Headless verify frame appears blank/uniform: " + outPath.string());
+        }
+    }
+}
+
 void Application::run() {
+    if (headlessVerify_) {
+        runHeadlessVerify();
+        return;
+    }
+
     auto lastTime = std::chrono::steady_clock::now();
     float displayedFps = 60.0f;
     float fpsElapsed = 0.0f;
@@ -271,16 +712,30 @@ void Application::run() {
             WT_VK_CHECK(acqRes);
         }
 
-        // Read back completed aerodynamic force from this frame-in-flight slot
+        // Read back completed aerodynamic force, torque, mass, GPU timestamps, and Cp(x/c) from this slot
         const glm::vec2 rawForce = solver_->readForceForFrame(currentFrame_);
+        const float rawTorque = solver_->readTorqueForFrame(currentFrame_);
+        const float totalMass = solver_->readTotalMassForFrame(currentFrame_);
+        if (!simSettings_.paused && solver_->totalSteps() > 0 && totalMass > 0.0f) {
+            if (!hasBaselineMass_) {
+                baselineMass_ = totalMass;
+                hasBaselineMass_ = true;
+            }
+        }
+        const float massDrift = (hasBaselineMass_ && baselineMass_ > 0.0f)
+            ? ((totalMass - baselineMass_) / baselineMass_)
+            : 0.0f;
+
         if (!simSettings_.paused && solver_->totalSteps() > 0 &&
             (hasSmoothedForce_ || rawForce.x != 0.0f || rawForce.y != 0.0f)) {
-            if (!hasSmoothedForce_) {
+            if (!hasSmoothedForce_ || simSettings_.validationMode) {
                 smoothedForce_ = rawForce;
+                smoothedTorque_ = rawTorque;
                 hasSmoothedForce_ = true;
             } else {
                 const float alpha = std::clamp(simSettings_.forceEmaAlpha, 0.01f, 1.0f);
                 smoothedForce_ = alpha * rawForce + (1.0f - alpha) * smoothedForce_;
+                smoothedTorque_ = alpha * rawTorque + (1.0f - alpha) * smoothedTorque_;
             }
         }
 
@@ -289,26 +744,48 @@ void Application::run() {
         const float clRaw = rawForce.y / std::max(qDyn, 1e-7f);
         const float cd = smoothedForce_.x / std::max(qDyn, 1e-7f);
         const float cl = smoothedForce_.y / std::max(qDyn, 1e-7f);
+        const float cm = smoothedTorque_ / std::max(qDyn * std::max(activeRefLength_, 1.0f), 1e-7f);
         const float lOverD = (std::abs(cd) > 1e-5f) ? (cl / cd) : 0.0f;
+
+        if (!simSettings_.paused && solver_->totalSteps() > 0 && std::isfinite(clRaw)) {
+            if (clStepHistory_.empty() || clStepHistory_.back().first < solver_->totalSteps()) {
+                if (clStepHistory_.size() >= 320) {
+                    clStepHistory_.pop_front();
+                }
+                clStepHistory_.emplace_back(solver_->totalSteps(), clRaw);
+            }
+        }
 
         TelemetrySnapshot telemetry;
         telemetry.cl = cl;
         telemetry.cd = cd;
+        telemetry.cm = cm;
         telemetry.clRaw = clRaw;
         telemetry.cdRaw = cdRaw;
         telemetry.lOverD = lOverD;
+        telemetry.strouhal = computeStrouhalNumber();
+        telemetry.blockageRatio = blockageRatio_;
         telemetry.speedMps = simSettings_.speedMetersPerSecond();
         telemetry.mach = simSettings_.physicalMach();
+        telemetry.reynolds = simSettings_.reynoldsNumber;
         telemetry.latticeUx = simSettings_.inletUx;
         telemetry.latticeMach = simSettings_.latticeMach();
         telemetry.nu = simSettings_.computeViscosity(activeRefLength_);
         telemetry.tauNu = simSettings_.computeTauNu(activeRefLength_);
+        telemetry.massDrift = massDrift;
         telemetry.fps = displayedFps;
         telemetry.mlups = simSettings_.paused
             ? 0.0f
             : (static_cast<float>(solver_->width()) * solver_->height() *
                static_cast<float>(simSettings_.substepsPerFrame) * displayedFps) / 1e6f;
+        telemetry.gpuSubstepsMs = simSettings_.paused ? 0.0f : solver_->readGpuSubstepsMsForFrame(currentFrame_);
+        telemetry.gpuMsPerSubstep = simSettings_.paused ? 0.0f : solver_->readGpuMsPerSubstepForFrame(currentFrame_);
+        telemetry.gpuMlups = simSettings_.paused ? 0.0f : solver_->readGpuMlupsForFrame(currentFrame_);
         telemetry.totalSteps = solver_->totalSteps();
+        telemetry.hasCpProfile = simSettings_.hasAirfoilBounds;
+        if (telemetry.hasCpProfile) {
+            telemetry.cpProfile = solver_->readCpProfileForFrame(currentFrame_);
+        }
 
         if (!simSettings_.paused && solver_->totalSteps() > 0) {
             ui_->pushTelemetry(telemetry);
@@ -325,20 +802,8 @@ void Application::run() {
         ProbeReadout probe{};
         if (probeActive) {
             const glm::vec4 rawProbe = solver_->readProbeForFrame(currentFrame_);
-            const uint32_t w = sdfGrid_->width();
-            const uint32_t h = sdfGrid_->height();
-            const uint32_t yBot = std::min(24u, h - 1);
-            const uint32_t yTop = (h > 25u) ? (h - 25u) : 0u;
-            bool openTunnel = true;
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t sx = static_cast<uint32_t>((0.25f + 0.15f * k) * static_cast<float>(w));
-                if (sdfGrid_->sdf()[static_cast<size_t>(yBot) * w + sx] <= 1.0f ||
-                    sdfGrid_->sdf()[static_cast<size_t>(yTop) * w + sx] <= 1.0f) {
-                    openTunnel = false;
-                    break;
-                }
-            }
-            const float xNorm = std::clamp(currGridPos_.x / static_cast<float>(std::max(w, 1u)), 0.0f, 1.0f);
+            const bool openTunnel = (simSettings_.boundaryMode == 0u) && !customWallsModified_;
+            const float xNorm = std::clamp(currGridPos_.x / static_cast<float>(std::max(solver_->width(), 1u)), 0.0f, 1.0f);
             const float deltaRhoRef = openTunnel ? solver_->readProbeDeltaRhoRefForFrame(currentFrame_, xNorm) : 0.0f;
             const float relDeltaRho = rawProbe.z - deltaRhoRef;
             const float inletMps = simSettings_.speedMetersPerSecond();
@@ -368,45 +833,69 @@ void Application::run() {
             const auto [defW, defH] = kGridPresets[uiState_.gridPresetIndex];
             if (solver_->width() != defW || solver_->height() != defH) {
                 sdfGrid_->resize(defW, defH);
-                applyAirfoil();
                 solver_->resizeGrid(defW, defH, *sdfGrid_, simSettings_, activeRefLength_);
                 renderer_->updateSolverDescriptors(*solver_);
+                applyAirfoil();
+                solver_->resetFlow(simSettings_, activeRefLength_, true);
             } else {
                 applyAirfoil();
                 solver_->resetFlow(simSettings_, activeRefLength_, true);
             }
             smoothedForce_ = {0.0f, 0.0f};
+            smoothedTorque_ = 0.0f;
             hasSmoothedForce_ = false;
+            hasBaselineMass_ = false;
+            clStepHistory_.clear();
             ui_->clearTelemetry();
         }
         if (actions.resizeGrid) {
             const auto [newW, newH] = kGridPresets[uiState_.gridPresetIndex];
+            if (uiState_.gridPresetIndex >= 3) {
+                simSettings_.substepsPerFrame = std::min(simSettings_.substepsPerFrame, 20);
+            }
             sdfGrid_->resize(newW, newH);
-            applyAirfoil();
             solver_->resizeGrid(newW, newH, *sdfGrid_, simSettings_, activeRefLength_);
             renderer_->updateSolverDescriptors(*solver_);
+            applyAirfoil();
+            solver_->resetFlow(simSettings_, activeRefLength_, true);
             smoothedForce_ = {0.0f, 0.0f};
+            smoothedTorque_ = 0.0f;
             hasSmoothedForce_ = false;
+            hasBaselineMass_ = false;
+            clStepHistory_.clear();
             ui_->clearTelemetry();
+        }
+        if (actions.loadDatFile) {
+            loadDatAirfoil(uiState_.datFilePath);
         }
         if (actions.placeAirfoil) {
             applyAirfoil();
         }
         if (actions.clearDomain) {
-            sdfGrid_->clear();
+            solver_->queueClearGeometry(true);
             activeRefLength_ = 100.0f;
-            solver_->uploadGeometry(*sdfGrid_);
+            blockageRatio_ = 0.0f;
+            customWallsModified_ = false;
+            simSettings_.hasAirfoilBounds = false;
+            hasBaselineMass_ = false;
             smoothedForce_ = {0.0f, 0.0f};
+            smoothedTorque_ = 0.0f;
             hasSmoothedForce_ = false;
+            clStepHistory_.clear();
         }
         if (actions.resetFlow) {
             solver_->resetFlow(simSettings_, activeRefLength_, true);
             smoothedForce_ = {0.0f, 0.0f};
+            smoothedTorque_ = 0.0f;
             hasSmoothedForce_ = false;
+            hasBaselineMass_ = false;
+            clStepHistory_.clear();
             ui_->clearTelemetry();
         }
         if (actions.resetTelemetry) {
             smoothedForce_ = rawForce;
+            smoothedTorque_ = rawTorque;
+            clStepHistory_.clear();
             ui_->clearTelemetry();
         }
 
@@ -448,8 +937,12 @@ void Application::run() {
         rpc.showBrush = (cursorInViewport_ && !ui_->wantsMouseCapture())
             ? static_cast<uint32_t>(uiState_.drawMode)
             : 0u;
+        rpc.seqColormap = static_cast<uint32_t>(simSettings_.seqColormap);
+        rpc.divColormap = static_cast<uint32_t>(simSettings_.divColormap);
+        rpc.licOverlay = simSettings_.licOverlay ? 1u : 0u;
+        rpc.licContrast = simSettings_.licContrast;
 
-        renderer_->recordDraw(frame.cmd, extent, solver_->currentSmokeIndex(), rpc);
+        renderer_->recordDraw(frame.cmd, extent, solver_->currentSmokeIndex(), solver_->currentLicIndex(), rpc);
         ui_->render(frame.cmd);
 
         vkCmdEndRenderPass(frame.cmd);

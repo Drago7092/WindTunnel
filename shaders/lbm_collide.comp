@@ -15,51 +15,109 @@ layout(push_constant) uniform PushConstants {
     float smokeDt;
     uint clearSmoke;
     uint accumulateForce;
+    uint validationMode;
+    uint boundaryMode;
+    uint recordMass;
+    float refCenterX;
+    float refCenterY;
 } pc;
 
 layout(std430, binding = 0) readonly buffer PopIn { float fIn[]; };
 layout(std430, binding = 1) writeonly buffer PopOut { float fOut[]; };
 layout(std430, binding = 2) readonly buffer SolidMaskBuf { uint solidMask[]; };
 
+shared vec2 sVel[18][18];
+
+vec2 loadCellVel(int x, int y, uint cellCount) {
+    int cx = clamp(x, 0, int(pc.width) - 1);
+    int cy = clamp(y, 0, int(pc.height) - 1);
+    uint idx = uint(cy) * pc.width + uint(cx);
+    if (solidMask[idx] == 1u) {
+        return vec2(0.0);
+    }
+    float rho = 0.0;
+    vec2 j = vec2(0.0);
+    for (int i = 0; i < 9; ++i) {
+        float fi = fIn[uint(i) * cellCount + idx];
+        rho += fi;
+        j += vec2(C[i]) * fi;
+    }
+    return j / max(rho, 1e-4);
+}
+
 void main() {
-    uint x = gl_GlobalInvocationID.x;
-    uint y = gl_GlobalInvocationID.y;
-    if (x >= pc.width || y >= pc.height) {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int lx = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) + 1;
+    uint cellCount = pc.width * pc.height;
+    bool inBounds = (x < int(pc.width) && y < int(pc.height));
+    uint idx = inBounds ? (uint(y) * pc.width + uint(x)) : 0u;
+    bool isSolid = inBounds ? (solidMask[idx] == 1u) : true;
+
+    float f[9];
+    float rho = 1.0;
+    vec2 u = vec2(0.0);
+    if (inBounds && !isSolid) {
+        rho = 0.0;
+        vec2 j = vec2(0.0);
+        for (int i = 0; i < 9; ++i) {
+            float fi = fIn[uint(i) * cellCount + idx];
+            f[i] = fi;
+            rho += fi;
+            j += vec2(C[i]) * fi;
+        }
+        rho = clamp(rho, 0.1, 10.0);
+        u = j / rho;
+    }
+    sVel[ly][lx] = u;
+
+    // Halo loads for WALE velocity gradient stencil
+    if (pc.validationMode == 0u) {
+        if (gl_LocalInvocationID.x == 0u) {
+            sVel[ly][0] = loadCellVel(x - 1, y, cellCount);
+        }
+        if (gl_LocalInvocationID.x == 15u || x == int(pc.width) - 1) {
+            sVel[ly][lx + 1] = loadCellVel(x + 1, y, cellCount);
+        }
+        if (gl_LocalInvocationID.y == 0u) {
+            sVel[0][lx] = loadCellVel(x, y - 1, cellCount);
+        }
+        if (gl_LocalInvocationID.y == 15u || y == int(pc.height) - 1) {
+            sVel[ly + 1][lx] = loadCellVel(x, y + 1, cellCount);
+        }
+    }
+
+    barrier();
+
+    if (!inBounds) {
         return;
     }
 
-    uint cellCount = pc.width * pc.height;
-    uint idx = y * pc.width + x;
-
-    if (solidMask[idx] == 1u) {
+    if (isSolid) {
         for (int i = 0; i < 9; ++i) {
             fOut[uint(i) * cellCount + idx] = W[i];
         }
         return;
     }
 
-    float f[9];
-    for (int i = 0; i < 9; ++i) {
-        f[i] = fIn[uint(i) * cellCount + idx];
-    }
-
     float m[9];
     toMoments(f, m);
 
-    float rho = clamp(m[0], 0.1, 10.0);
     float jx = m[3];
     float jy = m[5];
     float invRho = 1.0 / rho;
 
-    // Velocity magnitude limiter for extreme Mach safety (u < 0.45 < cs)
-    vec2 u = vec2(jx, jy) * invRho;
-    float speed = length(u);
-    if (speed > 0.45) {
-        u *= (0.45 / speed);
-        jx = u.x * rho;
-        jy = u.y * rho;
-        m[3] = jx;
-        m[5] = jy;
+    // Velocity magnitude limiter (active only in Interactive Mode for robustness)
+    if (pc.validationMode == 0u) {
+        float speed = length(u);
+        if (speed > 0.45) {
+            u *= (0.45 / speed);
+            jx = u.x * rho;
+            jy = u.y * rho;
+            m[3] = jx;
+            m[5] = jy;
+        }
     }
 
     float j2 = jx * jx + jy * jy;
@@ -75,64 +133,85 @@ void main() {
     meq[7] = (jx * jx - jy * jy) * invRho;
     meq[8] = (jx * jy) * invRho;
 
-    // Smagorinsky LES sub-grid turbulence viscosity from non-equilibrium stress moments
+    // WALE (Nicoud & Ducros, 1999) LES closure using exact 2D traceless square gradient tensor
+    // (vanishes in pure laminar shear and pure 2D solid-body rotation; disabled in Validation Mode)
     float tau0 = 1.0 / max(pc.sNu, 0.5);
-    float neqE = m[1] - meq[1];
-    float neqPxx = m[7] - meq[7];
-    float neqPxy = m[8] - meq[8];
-    float piXX = (1.0 / 6.0) * neqE + 0.5 * neqPxx;
-    float piYY = (1.0 / 6.0) * neqE - 0.5 * neqPxx;
-    float piXY = neqPxy;
-    float Q = sqrt(piXX * piXX + piYY * piYY + 2.0 * piXY * piXY);
-    const float Cs = 0.12;
-    float tauEff = 0.5 * (tau0 + sqrt(tau0 * tau0 + (18.0 * 1.41421356 * Cs * Cs * Q) * invRho));
-    float sNu = 1.0 / max(tauEff, 0.502);
+    float nuT = 0.0;
+    if (pc.validationMode == 0u) {
+        float gxx = 0.5 * (sVel[ly][lx + 1].x - sVel[ly][lx - 1].x);
+        float gxy = 0.5 * (sVel[ly + 1][lx].x - sVel[ly - 1][lx].x);
+        float gyx = 0.5 * (sVel[ly][lx + 1].y - sVel[ly][lx - 1].y);
+        float gyy = 0.5 * (sVel[ly + 1][lx].y - sVel[ly - 1][lx].y);
 
-    // Acoustic & vortex sponge damping along outer tunnel margins
+        float sXX = gxx;
+        float sYY = gyy;
+        float sXY = 0.5 * (gxy + gyx);
+        float s2 = max(sXX * sXX + sYY * sYY + 2.0 * sXY * sXY, 0.0);
+
+        float sdXX = 0.5 * (gxx * gxx - gyy * gyy);
+        float sdXY = (gxx + gyy) * sXY;
+        float sd2 = max(2.0 * (sdXX * sdXX + sdXY * sdXY), 0.0);
+
+        const float Cw = 0.325;
+        float sd1 = sqrt(sd2);
+        float sd1_2 = sqrt(sd1);
+        float s1 = sqrt(s2);
+        float num = sd2 * sd1;
+        float den = s2 * s2 * s1 + sd2 * sd1_2;
+        if (den > 1e-18) {
+            nuT = (Cw * Cw * num) / den;
+        }
+    }
+    float tauEff = tau0 + 3.0 * nuT;
+    float sNu = 1.0 / max(tauEff, 0.5005);
+
+    // Acoustic & vortex sponge damping along outer tunnel margins (Interactive WindTunnel Mode only)
     float sBulk = pc.sBulk;
     float sEps = pc.sEps;
     float sGhost = pc.sGhost;
 
-    // Outlet sponge (right 20 cells)
-    float spongeOut = 0.0;
-    if (pc.width > 64u && x >= pc.width - 20u) {
-        float t = float(x - (pc.width - 20u)) / 20.0;
-        spongeOut = t * t * (3.0 - 2.0 * t);
-    }
-    // Inlet & top/bottom smooth acoustic absorbing layer (16 cells)
-    float spongeWall = 0.0;
-    if (pc.height > 48u) {
-        float tBot = (y < 16u) ? float(16u - y) / 16.0 : 0.0;
-        float tTop = (y >= pc.height - 16u) ? float(y - (pc.height - 16u) + 1u) / 16.0 : 0.0;
-        float tw = max(tBot, tTop);
-        spongeWall = max(spongeWall, tw * tw * (3.0 - 2.0 * tw));
-    }
-    if (pc.width > 48u && x > 0u && x < 16u) {
-        float tx = float(16u - x) / 16.0;
-        spongeWall = max(spongeWall, tx * tx * (3.0 - 2.0 * tx));
-    }
+    if (pc.validationMode == 0u && pc.boundaryMode == 0u) {
+        uint ux = uint(x);
+        uint uy = uint(y);
 
-    float spongeAcoustic = max(spongeOut, spongeWall);
-    sBulk = mix(sBulk, 0.65, spongeAcoustic * 0.85);
-    sEps  = mix(sEps,  0.65, spongeAcoustic * 0.85);
-    sNu   = mix(sNu,   1.45, spongeOut * 0.65);
+        float spongeOut = 0.0;
+        if (pc.width > 64u && ux >= pc.width - 20u) {
+            float t = float(ux - (pc.width - 20u)) / 20.0;
+            spongeOut = t * t * (3.0 - 2.0 * t);
+        }
+        float spongeWall = 0.0;
+        if (pc.height > 48u) {
+            float tBot = (uy < 16u) ? float(16u - uy) / 16.0 : 0.0;
+            float tTop = (uy >= pc.height - 16u) ? float(uy - (pc.height - 16u) + 1u) / 16.0 : 0.0;
+            float tw = max(tBot, tTop);
+            spongeWall = max(spongeWall, tw * tw * (3.0 - 2.0 * tw));
+        }
+        if (pc.width > 48u && ux > 0u && ux < 16u) {
+            float tx = float(16u - ux) / 16.0;
+            spongeWall = max(spongeWall, tx * tx * (3.0 - 2.0 * tx));
+        }
 
-    // Gentle smooth non-reflecting pressure damping in outer border sponge (preserve shear velocity)
-    if (spongeAcoustic > 0.0) {
-        float damp = spongeOut * 0.04 + spongeWall * 0.03;
-        rho = mix(rho, 1.0, damp);
-        jy = mix(jy, 0.0, spongeWall * 0.03);
-        j2 = jx * jx + jy * jy;
-        invRho = 1.0 / rho;
-        m[0] = rho;
-        m[5] = jy;
-        meq[0] = rho;
-        meq[1] = -2.0 * rho + 3.0 * j2 * invRho;
-        meq[2] =  rho - 3.0 * j2 * invRho;
-        meq[5] =  jy;
-        meq[6] = -jy;
-        meq[7] = (jx * jx - jy * jy) * invRho;
-        meq[8] = (jx * jy) * invRho;
+        float spongeAcoustic = max(spongeOut, spongeWall);
+        sBulk = mix(sBulk, 0.65, spongeAcoustic * 0.85);
+        sEps  = mix(sEps,  0.65, spongeAcoustic * 0.85);
+        sNu   = mix(sNu,   1.45, spongeOut * 0.65);
+
+        if (spongeAcoustic > 0.0) {
+            float damp = spongeOut * 0.04 + spongeWall * 0.03;
+            rho = mix(rho, 1.0, damp);
+            jy = mix(jy, 0.0, spongeWall * 0.03);
+            j2 = jx * jx + jy * jy;
+            invRho = 1.0 / rho;
+            m[0] = rho;
+            m[5] = jy;
+            meq[0] = rho;
+            meq[1] = -2.0 * rho + 3.0 * j2 * invRho;
+            meq[2] =  rho - 3.0 * j2 * invRho;
+            meq[5] =  jy;
+            meq[6] = -jy;
+            meq[7] = (jx * jx - jy * jy) * invRho;
+            meq[8] = (jx * jy) * invRho;
+        }
     }
 
     // Relaxation rates S = diag(0, s_e, s_eps, 0, s_q, 0, s_q, s_nu, s_nu)

@@ -8,17 +8,17 @@ layout(push_constant) uniform ReducePushConstants {
     uint accumulate; // 0 = overwrite totalForce[0], 1 = add to totalForce[0]
 } pc;
 
-layout(std430, binding = 0) readonly buffer InBuf { vec2 inData[]; };
-layout(std430, binding = 1) buffer OutBuf { vec2 outData[]; };
+layout(std430, binding = 0) readonly buffer InBuf { vec4 inData[]; };
+layout(std430, binding = 1) buffer OutBuf { vec4 outData[]; };
 
-shared vec2 sSum[256];
+shared vec4 sSum[256];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
 
     if (pc.passMode == 0u) {
         uint gid = gl_GlobalInvocationID.x;
-        sSum[tid] = (gid < pc.count) ? inData[gid] : vec2(0.0);
+        sSum[tid] = (gid < pc.count) ? inData[gid] : vec4(0.0);
         barrier();
 
         for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -32,7 +32,7 @@ void main() {
             outData[gl_WorkGroupID.x] = sSum[0];
         }
     } else {
-        vec2 acc = vec2(0.0);
+        vec4 acc = vec4(0.0);
         for (uint i = tid; i < pc.count; i += 256u) {
             acc += inData[i];
         }

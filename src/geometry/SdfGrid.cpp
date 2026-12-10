@@ -337,6 +337,61 @@ void SdfGrid::recomputeLinkQRegion(int minX, int minY, int maxX, int maxY) {
     }
 }
 
+void SdfGrid::setCylinder(glm::vec2 center, float radius) {
+    const size_t nCells = cellCount();
+    std::fill(solidMask_.begin(), solidMask_.end(), 0u);
+    std::fill(linkQ_.begin(), linkQ_.end(), -1.0f);
+    pendingRefill_ = false;
+
+    const float r = std::max(radius, 1.0f);
+    const float rSq = r * r;
+
+    for (uint32_t y = 0; y < height_; ++y) {
+        for (uint32_t x = 0; x < width_; ++x) {
+            const size_t idx = static_cast<size_t>(y) * width_ + x;
+            const glm::vec2 p(static_cast<float>(x), static_cast<float>(y));
+            const float d = glm::length(p - center) - r;
+            sdf_[idx] = d;
+            if (d <= 0.0f) {
+                solidMask_[idx] = 1u;
+            }
+        }
+    }
+
+    const int minX = std::max(0, static_cast<int>(std::floor(center.x - r)) - 2);
+    const int minY = std::max(0, static_cast<int>(std::floor(center.y - r)) - 2);
+    const int maxX = std::min(static_cast<int>(width_) - 1, static_cast<int>(std::ceil(center.x + r)) + 2);
+    const int maxY = std::min(static_cast<int>(height_) - 1, static_cast<int>(std::ceil(center.y + r)) + 2);
+
+    for (int y = minY; y <= maxY; ++y) {
+        for (int x = minX; x <= maxX; ++x) {
+            const size_t idx = static_cast<size_t>(y) * width_ + static_cast<size_t>(x);
+            if (solidMask_[idx] == 1u) {
+                continue;
+            }
+            const glm::vec2 p = glm::vec2(static_cast<float>(x), static_cast<float>(y)) - center;
+            const float c = glm::dot(p, p) - rSq;
+            for (int dir = 0; dir < 8; ++dir) {
+                const int nx = x + kDirs[dir].x;
+                const int ny = y + kDirs[dir].y;
+                if (nx < 0 || nx >= static_cast<int>(width_) || ny < 0 || ny >= static_cast<int>(height_)) {
+                    continue;
+                }
+                const size_t nIdx = static_cast<size_t>(ny) * width_ + static_cast<size_t>(nx);
+                if (solidMask_[nIdx] != 1u) {
+                    continue;
+                }
+                const glm::vec2 ci(static_cast<float>(kDirs[dir].x), static_cast<float>(kDirs[dir].y));
+                const float a = glm::dot(ci, ci);
+                const float b = glm::dot(p, ci);
+                const float disc = std::max(b * b - a * c, 0.0f);
+                const float q = (-b - std::sqrt(disc)) / a;
+                linkQ_[static_cast<size_t>(dir) * nCells + idx] = std::clamp(q, 0.0f, 0.9999f);
+            }
+        }
+    }
+}
+
 void SdfGrid::clearRefillFlags() {
     for (uint32_t& s : solidMask_) {
         if (s == 2u || s == 3u) {

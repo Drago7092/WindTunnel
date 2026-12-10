@@ -1,0 +1,161 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    float inletUx;
+    float sNu;
+    float sBulk;
+    float sEps;
+    float sGhost;
+    uint stepCount;
+    float smokeDt;
+    uint clearSmoke;
+    uint accumulateForce;
+    uint validationMode;
+    uint boundaryMode;
+    uint recordMass;
+    float refCenterX;
+    float refCenterY;
+    uint stepParity;
+    uint turbulenceModel;
+    uint licEnabled;
+    float nu0;
+    float chord;
+    float chordMinX;
+    float chordMaxX;
+    float chordMinY;
+    float chordMaxY;
+    float aoaRad;
+    uint cpBins;
+} pc;
+
+layout(binding = 0) uniform sampler2D macroTex;
+layout(binding = 1) uniform sampler2D sdfTex;
+layout(binding = 2) uniform sampler2D licRead;
+layout(r32f, binding = 3) writeonly uniform image2D licWrite;
+
+float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float licNoise(vec2 cellPos) {
+    float n0 = valueNoise(cellPos * 0.85);
+    float n1 = valueNoise(cellPos * 1.75 + vec2(17.3, 9.1));
+    return 0.72 * n0 + 0.28 * n1;
+}
+
+vec2 sampleFlowDir(vec2 cellPos, vec2 gridSize) {
+    vec2 uv = clamp(cellPos / gridSize, vec2(0.0), vec2(1.0));
+    vec2 u = texture(macroTex, uv).xy;
+    float sp = length(u);
+    return (sp > 1e-6) ? (u / sp) : vec2(0.0);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.width) || gid.y >= int(pc.height)) {
+        return;
+    }
+
+    vec2 gridSize = vec2(float(pc.width), float(pc.height));
+    vec2 centerPos = vec2(gid) + 0.5;
+    vec2 uv = centerPos / gridSize;
+
+    float sdf = texture(sdfTex, uv).r;
+    if (sdf <= 0.0) {
+        imageStore(licWrite, gid, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec2 u0 = texture(macroTex, uv).xy;
+    float speed0 = length(u0);
+    float motionAmt = smoothstep(0.0, 0.15 * max(pc.inletUx, 1e-4), speed0);
+    float phase = float(pc.stepCount) * 0.045;
+
+    const int kHalfSteps = 12;
+    const float ds = 1.15;
+    const float sigma = 6.5;
+
+    float w0 = mix(1.0, 0.55 + 0.45 * cos(phase), motionAmt);
+    float sum = w0 * licNoise(centerPos);
+    float wSum = w0;
+
+    // Forward streamline integration (+u)
+    vec2 posF = centerPos;
+    for (int k = 1; k <= kHalfSteps; ++k) {
+        vec2 d1 = sampleFlowDir(posF, gridSize);
+        if (dot(d1, d1) < 0.25) {
+            break;
+        }
+        vec2 d2 = sampleFlowDir(posF + d1 * (0.5 * ds), gridSize);
+        vec2 dir = (dot(d2, d2) > 0.25) ? d2 : d1;
+        posF += dir * ds;
+        vec2 fUV = posF / gridSize;
+        if (fUV.x < 0.0 || fUV.x > 1.0 || fUV.y < 0.0 || fUV.y > 1.0) {
+            break;
+        }
+        if (texture(sdfTex, fUV).r <= 0.0) {
+            break;
+        }
+        float s = float(k) * ds;
+        float gauss = exp(-0.5 * (s / sigma) * (s / sigma));
+        float wave = mix(1.0, 0.55 + 0.45 * cos(0.75 * s + phase), motionAmt);
+        float w = gauss * wave;
+        sum += w * licNoise(posF);
+        wSum += w;
+    }
+
+    // Backward streamline integration (-u)
+    vec2 posB = centerPos;
+    for (int k = 1; k <= kHalfSteps; ++k) {
+        vec2 d1 = sampleFlowDir(posB, gridSize);
+        if (dot(d1, d1) < 0.25) {
+            break;
+        }
+        vec2 d2 = sampleFlowDir(posB - d1 * (0.5 * ds), gridSize);
+        vec2 dir = (dot(d2, d2) > 0.25) ? d2 : d1;
+        posB -= dir * ds;
+        vec2 bUV = posB / gridSize;
+        if (bUV.x < 0.0 || bUV.x > 1.0 || bUV.y < 0.0 || bUV.y > 1.0) {
+            break;
+        }
+        if (texture(sdfTex, bUV).r <= 0.0) {
+            break;
+        }
+        float s = -float(k) * ds;
+        float gauss = exp(-0.5 * (s / sigma) * (s / sigma));
+        float wave = mix(1.0, 0.55 + 0.45 * cos(0.75 * s + phase), motionAmt);
+        float w = gauss * wave;
+        sum += w * licNoise(posB);
+        wSum += w;
+    }
+
+    float mean = sum / max(wSum, 1e-4);
+    float spatialLic = clamp(0.5 + (mean - 0.5) * 4.2, 0.0, 1.0);
+    spatialLic = smoothstep(0.12, 0.88, spatialLic);
+    float calmMask = smoothstep(0.0, 0.03 * max(pc.inletUx, 1e-4), speed0);
+    spatialLic = clamp(mix(0.5, spatialLic, calmMask), 0.02, 1.0);
+
+    // Advected IBFV temporal blend when previous frame LIC is populated
+    vec2 backUV = clamp((centerPos - u0 * min(pc.smokeDt * 0.35, 6.0)) / gridSize, vec2(0.0), vec2(1.0));
+    float prev = texture(licRead, backUV).r;
+    float outLic = (prev > 0.01) ? mix(spatialLic, prev, 0.35) : spatialLic;
+
+    imageStore(licWrite, gid, vec4(clamp(outLic, 0.02, 1.0), 0.0, 0.0, 1.0));
+}

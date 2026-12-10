@@ -10,7 +10,12 @@
 #include <glm/vec2.hpp>
 #include <glm/vec4.hpp>
 #include <array>
+#include <cstdint>
+#include <deque>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 struct GLFWwindow;
 
@@ -39,13 +44,20 @@ private:
     void destroySyncObjects();
     void recreateSwapchain();
     void applyAirfoil();
+    void loadDatAirfoil(const std::string& filePath);
     void handleMouseDrawing(const glm::vec4& viewportRect);
     glm::vec4 computeViewportRect(uint32_t winW, uint32_t winH) const;
+    float computeStrouhalNumber() const;
+    void runHeadlessVerify();
 
     static void framebufferResizeCallback(GLFWwindow* window, int width, int height);
+    static void dropCallback(GLFWwindow* window, int count, const char** paths);
 
     GLFWwindow* window_ = nullptr;
     bool framebufferResized_ = false;
+    bool headlessVerify_ = false;
+    std::string headlessOutDir_;
+    uint32_t headlessSteps_ = 450;
 
     std::unique_ptr<VulkanContext> ctx_;
     std::unique_ptr<Swapchain> swapchain_;
@@ -61,8 +73,14 @@ private:
     UIState uiState_{};
     SimulationSettings simSettings_{};
     float activeRefLength_ = 160.0f;
+    float blockageRatio_ = 0.0f;
+    bool customWallsModified_ = false;
     glm::vec2 smoothedForce_{0.0f};
+    float smoothedTorque_ = 0.0f;
     bool hasSmoothedForce_ = false;
+    float baselineMass_ = 0.0f;
+    bool hasBaselineMass_ = false;
+    std::deque<std::pair<uint64_t, float>> clStepHistory_;
 
     bool isDrawing_ = false;
     glm::vec2 prevGridPos_{0.0f};

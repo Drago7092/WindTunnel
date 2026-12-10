@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <fstream>
+#include <limits>
 #include <numbers>
+#include <sstream>
+#include <string>
 
 namespace wt {
 
@@ -202,19 +206,283 @@ AirfoilResult AirfoilGenerator::generate(const AirfoilSpec& spec) {
     }
 
     // Rotate around quarter-chord (0.25, 0) by -AoA so +AoA pitches LE up (+Y)
-    const float aoaRad = -spec.aoaDegrees * (std::numbers::pi_v<float> / 180.0f);
+    result.polygon = transformPolygon(result.polygon, spec.chord, spec.aoaDegrees, spec.center);
+    result.name = "NACA " + digits;
+    result.valid = true;
+    return result;
+}
+
+std::vector<glm::vec2> AirfoilGenerator::transformPolygon(const std::vector<glm::vec2>& unitChordPolygon,
+                                                          float chord,
+                                                          float aoaDegrees,
+                                                          glm::vec2 center) {
+    std::vector<glm::vec2> out = unitChordPolygon;
+    const float aoaRad = -aoaDegrees * (std::numbers::pi_v<float> / 180.0f);
     const float c = std::cos(aoaRad);
     const float s = std::sin(aoaRad);
 
-    for (glm::vec2& pt : result.polygon) {
-        const float px = (pt.x - 0.25f) * spec.chord;
-        const float py = pt.y * spec.chord;
-        pt.x = spec.center.x + (px * c - py * s);
-        pt.y = spec.center.y + (px * s + py * c);
+    for (glm::vec2& pt : out) {
+        const float px = (pt.x - 0.25f) * chord;
+        const float py = pt.y * chord;
+        pt.x = center.x + (px * c - py * s);
+        pt.y = center.y + (px * s + py * c);
+    }
+    return out;
+}
+
+namespace {
+
+std::string trimWhitespace(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+bool tryParseTwoFloats(const std::string& line, float& outX, float& outY) {
+    std::istringstream iss(line);
+    float x = 0.0f;
+    float y = 0.0f;
+    if (!(iss >> x >> y)) {
+        return false;
+    }
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        return false;
+    }
+    std::string extra;
+    if (iss >> extra) {
+        // Allow inline comments starting with #, !, %, or ;
+        if (extra[0] != '#' && extra[0] != '!' && extra[0] != '%' && extra[0] != ';') {
+            return false;
+        }
+    }
+    outX = x;
+    outY = y;
+    return true;
+}
+
+double signedPolygonArea2(const std::vector<glm::vec2>& poly) {
+    double area2 = 0.0;
+    const size_t n = poly.size();
+    for (size_t i = 0; i < n; ++i) {
+        const glm::vec2& a = poly[i];
+        const glm::vec2& b = poly[(i + 1) % n];
+        area2 += static_cast<double>(a.x) * static_cast<double>(b.y) -
+                 static_cast<double>(b.x) * static_cast<double>(a.y);
+    }
+    return area2;
+}
+
+} // namespace
+
+AirfoilResult AirfoilGenerator::parseSeligDatText(const std::string& contents,
+                                                  float chord,
+                                                  float aoaDegrees,
+                                                  glm::vec2 center) {
+    AirfoilResult result;
+
+    std::istringstream stream(contents);
+    std::string line;
+    std::vector<glm::vec2> pairs;
+    bool seenCoords = false;
+
+    while (std::getline(stream, line)) {
+        const std::string trimmed = trimWhitespace(line);
+        if (trimmed.empty()) {
+            continue;
+        }
+        const char first = trimmed[0];
+        if (first == '#' || first == '!' || first == '%' || first == ';') {
+            continue;
+        }
+
+        float x = 0.0f;
+        float y = 0.0f;
+        if (tryParseTwoFloats(trimmed, x, y)) {
+            seenCoords = true;
+            pairs.emplace_back(x, y);
+        } else if (!seenCoords && result.name.empty()) {
+            result.name = trimmed;
+        } else if (!seenCoords) {
+            // Allow multi-line descriptive header before coordinates begin
+            result.name += " " + trimmed;
+        } else {
+            result.errorMessage = "Malformed coordinate line in .dat file: " + trimmed;
+            return result;
+        }
     }
 
+    if (pairs.size() < 6) {
+        result.errorMessage = "Airfoil .dat file must contain at least 6 coordinate pairs.";
+        return result;
+    }
+
+    // Detect Lednicer format: first line is (nUpper, nLower) counts >= 3
+    bool isLednicer = false;
+    size_t nUpper = 0;
+    size_t nLower = 0;
+    {
+        const glm::vec2 p0 = pairs.front();
+        if (p0.x >= 3.0f && p0.y >= 3.0f &&
+            std::abs(p0.x - std::round(p0.x)) < 1e-3f &&
+            std::abs(p0.y - std::round(p0.y)) < 1e-3f) {
+            const size_t nu = static_cast<size_t>(std::lround(p0.x));
+            const size_t nl = static_cast<size_t>(std::lround(p0.y));
+            if (1u + nu + nl == pairs.size()) {
+                isLednicer = true;
+                nUpper = nu;
+                nLower = nl;
+            }
+        }
+    }
+
+    std::vector<glm::vec2> poly;
+    if (isLednicer) {
+        std::vector<glm::vec2> upper(pairs.begin() + 1, pairs.begin() + 1 + static_cast<ptrdiff_t>(nUpper));
+        std::vector<glm::vec2> lower(pairs.begin() + 1 + static_cast<ptrdiff_t>(nUpper), pairs.end());
+
+        if (upper.front().x > upper.back().x) {
+            std::reverse(upper.begin(), upper.end());
+        }
+        if (lower.front().x > lower.back().x) {
+            std::reverse(lower.begin(), lower.end());
+        }
+
+        // Assemble TE -> Upper -> LE -> Lower
+        poly.reserve(upper.size() + lower.size());
+        for (auto it = upper.rbegin(); it != upper.rend(); ++it) {
+            poly.push_back(*it);
+        }
+        const float epsSq = 1e-10f;
+        for (size_t i = 0; i < lower.size(); ++i) {
+            if (i == 0 && !poly.empty()) {
+                const glm::vec2 d = lower[i] - poly.back();
+                if (d.x * d.x + d.y * d.y < epsSq) {
+                    continue;
+                }
+            }
+            poly.push_back(lower[i]);
+        }
+    } else {
+        poly = std::move(pairs);
+    }
+
+    // Compute X bounds for chord [0, 1] normalization
+    float minX = std::numeric_limits<float>::max();
+    float maxX = std::numeric_limits<float>::lowest();
+    for (const glm::vec2& pt : poly) {
+        minX = std::min(minX, pt.x);
+        maxX = std::max(maxX, pt.x);
+    }
+    const float chordSpan = maxX - minX;
+    if (chordSpan <= 1e-6f) {
+        result.errorMessage = "Airfoil .dat file has zero or degenerate chord length.";
+        return result;
+    }
+
+    const float invChord = 1.0f / chordSpan;
+    for (glm::vec2& pt : poly) {
+        pt.x = (pt.x - minX) * invChord;
+        pt.y = pt.y * invChord;
+    }
+
+    // Remove consecutive duplicate vertices
+    std::vector<glm::vec2> deduped;
+    deduped.reserve(poly.size());
+    for (const glm::vec2& pt : poly) {
+        if (deduped.empty()) {
+            deduped.push_back(pt);
+        } else {
+            const glm::vec2 d = pt - deduped.back();
+            if (d.x * d.x + d.y * d.y > 1e-12f) {
+                deduped.push_back(pt);
+            }
+        }
+    }
+    poly = std::move(deduped);
+
+    if (poly.size() < 5) {
+        result.errorMessage = "Airfoil .dat file has too few distinct vertices.";
+        return result;
+    }
+
+    // For Selig files that start at LE (x ~ 0) rather than TE (x ~ 1), rotate so TE is index 0
+    if (!isLednicer) {
+        const glm::vec2 dEnd = poly.back() - poly.front();
+        const bool endpointsCoincide = (dEnd.x * dEnd.x + dEnd.y * dEnd.y < 1e-10f);
+        if (endpointsCoincide) {
+            poly.pop_back();
+        }
+        if (poly.front().x < 0.5f) {
+            auto maxIt = std::max_element(poly.begin(), poly.end(),
+                                          [](const glm::vec2& a, const glm::vec2& b) { return a.x < b.x; });
+            std::rotate(poly.begin(), maxIt, poly.end());
+        }
+    }
+
+    // Enforce CCW winding (TE -> Upper -> LE -> Lower) while keeping TE at index 0
+    const double area2 = signedPolygonArea2(poly);
+    if (std::abs(area2) <= 1e-9) {
+        result.errorMessage = "Airfoil .dat polygon has zero enclosed area.";
+        return result;
+    }
+    if (area2 < 0.0) {
+        std::reverse(poly.begin() + 1, poly.end());
+    }
+
+    // Enforce trailing-edge closure at x = 1.0
+    {
+        const glm::vec2 teA = poly.front();
+        const glm::vec2 diffBack = teA - poly.back();
+        const glm::vec2 diffNext = teA - poly[1];
+        const float gapBackSq = diffBack.x * diffBack.x + diffBack.y * diffBack.y;
+        const float gapNextSq = diffNext.x * diffNext.x + diffNext.y * diffNext.y;
+
+        if (gapBackSq < 1e-10f) {
+            poly.pop_back();
+        } else if (gapNextSq < 1e-10f) {
+            poly.erase(poly.begin() + 1);
+        } else if (teA.x > 0.90f && poly.back().x > 0.90f && std::sqrt(gapBackSq) < 0.05f) {
+            poly.front() = glm::vec2(1.0f, 0.5f * (teA.y + poly.back().y));
+            poly.pop_back();
+        } else if (teA.x > 0.90f && poly[1].x > 0.90f && std::sqrt(gapNextSq) < 0.05f) {
+            poly.front() = glm::vec2(1.0f, 0.5f * (teA.y + poly[1].y));
+            poly.erase(poly.begin() + 1);
+        }
+    }
+
+    if (poly.size() < 4) {
+        result.errorMessage = "Airfoil .dat file collapsed to fewer than 4 vertices.";
+        return result;
+    }
+
+    if (result.name.empty()) {
+        result.name = "Custom .dat";
+    }
+
+    result.polygon = transformPolygon(poly, chord, aoaDegrees, center);
     result.valid = true;
     return result;
+}
+
+AirfoilResult AirfoilGenerator::loadSeligDat(const std::string& filePath,
+                                             float chord,
+                                             float aoaDegrees,
+                                             glm::vec2 center) {
+    AirfoilResult result;
+    std::ifstream file(filePath);
+    if (!file.is_open()) {
+        result.errorMessage = "Failed to open airfoil file: " + filePath;
+        return result;
+    }
+    std::ostringstream buffer;
+    buffer << file.rdbuf();
+    return parseSeligDatText(buffer.str(), chord, aoaDegrees, center);
 }
 
 } // namespace wt

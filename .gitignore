@@ -31,3 +31,8 @@ CMakeUserPresets.json
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local agent instructions & skills (never push to GitHub)
+AGENTS.md
+.agents/
+

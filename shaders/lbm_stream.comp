@@ -15,15 +15,20 @@ layout(push_constant) uniform PushConstants {
     float smokeDt;
     uint clearSmoke;
     uint accumulateForce;
+    uint validationMode;
+    uint boundaryMode;
+    uint recordMass;
+    float refCenterX;
+    float refCenterY;
 } pc;
 
 // fStarIn holds post-collision populations f* at time t.
-// fOut holds f at time t (read for convective outlet) and receives f(t+1).
+// fOut holds f at time t (read for Lou et al. 2013 convective outlet) and receives f(t+1).
 layout(std430, binding = 0) buffer PopOut { float fOut[]; };
 layout(std430, binding = 1) readonly buffer PopStarIn { float fStarIn[]; };
 layout(std430, binding = 2) readonly buffer SolidMaskBuf { uint solidMask[]; };
 layout(std430, binding = 3) readonly buffer LinkQBuf { float linkQ[]; };
-layout(std430, binding = 4) buffer ForceCellBuf { vec2 forceCells[]; };
+layout(std430, binding = 4) buffer ForceCellBuf { vec4 forceCells[]; };
 
 void main() {
     int x = int(gl_GlobalInvocationID.x);
@@ -39,12 +44,12 @@ void main() {
 
     if (solidMask[idx] == 1u) {
         if (pc.accumulateForce == 0u) {
-            forceCells[idx] = vec2(0.0);
+            forceCells[idx] = vec4(0.0);
         }
         return;
     }
 
-    // Preserve previous populations at this node for convective outlet
+    // Preserve previous populations at this node for Lou et al. (2013) convective outlet
     float fPrev[9];
     for (int i = 0; i < 9; ++i) {
         fPrev[i] = fOut[uint(i) * cellCount + idx];
@@ -54,8 +59,9 @@ void main() {
     fNew[0] = fStarIn[idx];
 
     vec2 localForce = vec2(0.0);
+    float localTorque = 0.0;
 
-    // Pull streaming + Second-Order Bouzidi curved obstacle boundary + MEM force
+    // Pull streaming + Second-Order Bouzidi curved obstacle boundary + MEM force & torque
     for (int k = 1; k < 9; ++k) {
         int i = OPP[k]; // Link i points from x_f to neighbor x_n = x_f + C[i]
         ivec2 xn = ivec2(x, y) + C[i];
@@ -72,7 +78,7 @@ void main() {
             // Standard streaming from fluid neighbor xn
             fNew[k] = fStarIn[uint(k) * cellCount + nIdx];
         } else {
-            // Neighbor xn is solid: Second-Order Bouzidi interpolation
+            // Neighbor xn is solid: Second-Order Bouzidi interpolation (falling back if xff is solid)
             float fStarI = fStarIn[uint(i) * cellCount + idx];
             if (q < 0.5) {
                 ivec2 xff = ivec2(x, y) - C[i];
@@ -91,62 +97,129 @@ void main() {
                 fNew[k] = inv2q * fStarI + (2.0 * q - 1.0) * inv2q * fStarIn[uint(k) * cellCount + idx];
             }
 
-            // Momentum Exchange Method (MEM) force transferred to solid obstacle
-            localForce += (fStarI + fNew[k]) * vec2(C[i]);
+            // Momentum Exchange Method (MEM) force & torque transferred to solid obstacle
+            vec2 linkForce = (fStarI + fNew[k]) * vec2(C[i]);
+            localForce += linkForce;
+            vec2 xw = vec2(float(x), float(y)) + q * vec2(C[i]);
+            vec2 r = xw - vec2(pc.refCenterX, pc.refCenterY);
+            localTorque += r.x * linkForce.y - r.y * linkForce.x;
         }
     }
 
-    // Tunnel Top & Bottom Walls: Free-slip specular reflection
-    if (y == 0) {
-        fNew[2] = fStarIn[4u * cellCount + idx];
-        fNew[5] = fStarIn[8u * cellCount + idx];
-        fNew[6] = fStarIn[7u * cellCount + idx];
-    } else if (y == Ny - 1) {
-        fNew[4] = fStarIn[2u * cellCount + idx];
-        fNew[7] = fStarIn[6u * cellCount + idx];
-        fNew[8] = fStarIn[5u * cellCount + idx];
-    }
-
-    // Left Boundary (x == 0): Zou-He velocity inlet u = (u_in, 0)
-    if (x == 0) {
-        float uIn = pc.inletUx;
-        float rhoIn = (fNew[0] + fNew[2] + fNew[4] + 2.0 * (fNew[3] + fNew[6] + fNew[7])) / max(1.0 - uIn, 0.1);
-        float halfDiff24 = 0.5 * (fNew[2] - fNew[4]);
-        fNew[1] = fNew[3] + (2.0 / 3.0) * rhoIn * uIn;
-        fNew[5] = fNew[7] - halfDiff24 + (1.0 / 6.0) * rhoIn * uIn;
-        fNew[8] = fNew[6] + halfDiff24 + (1.0 / 6.0) * rhoIn * uIn;
-    }
-
-    // Right Boundary (x == Nx - 1): Zero-gradient outflow with backflow suction guard
-    if (x == Nx - 1 && Nx >= 2) {
-        uint leftIdx = uint(y) * pc.width + uint(Nx - 2);
-        float rhoL = 0.0;
-        vec2 jL = vec2(0.0);
-        for (int i = 0; i < 9; ++i) {
-            float fi = fStarIn[uint(i) * cellCount + leftIdx];
-            rhoL += fi;
-            jL += vec2(C[i]) * fi;
+    if (pc.boundaryMode == 1u) {
+        // Mode 1: Lid-Driven Cavity (half-way bounce-back on left/right/bottom walls, moving top lid)
+        if (x == 0) {
+            fNew[1] = fStarIn[3u * cellCount + idx];
+            fNew[5] = fStarIn[7u * cellCount + idx];
+            fNew[8] = fStarIn[6u * cellCount + idx];
+        } else if (x == Nx - 1) {
+            fNew[3] = fStarIn[1u * cellCount + idx];
+            fNew[6] = fStarIn[8u * cellCount + idx];
+            fNew[7] = fStarIn[5u * cellCount + idx];
         }
-        vec2 uL = jL / max(rhoL, 1e-4);
-        if (uL.x >= 0.0) {
-            fNew[3] = fStarIn[3u * cellCount + leftIdx];
-            fNew[6] = fStarIn[6u * cellCount + leftIdx];
-            fNew[7] = fStarIn[7u * cellCount + leftIdx];
+        if (y == 0) {
+            fNew[2] = fStarIn[4u * cellCount + idx];
+            fNew[5] = fStarIn[7u * cellCount + idx];
+            fNew[6] = fStarIn[8u * cellCount + idx];
+        } else if (y == Ny - 1 && x > 0 && x < Nx - 1) {
+            // Moving lid half-way bounce-back on interior top lid nodes with u_w = (u_lid, 0)
+            float uLid = pc.inletUx;
+            fNew[4] = fStarIn[2u * cellCount + idx];
+            fNew[7] = fStarIn[5u * cellCount + idx] - (1.0 / 6.0) * uLid;
+            fNew[8] = fStarIn[6u * cellCount + idx] + (1.0 / 6.0) * uLid;
+        } else if (y == Ny - 1) {
+            fNew[4] = fStarIn[2u * cellCount + idx];
+            fNew[7] = fStarIn[5u * cellCount + idx];
+            fNew[8] = fStarIn[6u * cellCount + idx];
+        }
+    } else {
+        // Top & Bottom Walls: Free-slip (WindTunnel mode 0) or No-slip half-way bounce-back (ChannelPoiseuille mode 2)
+        if (pc.boundaryMode == 2u) {
+            if (y == 0) {
+                fNew[2] = fStarIn[4u * cellCount + idx];
+                fNew[5] = fStarIn[7u * cellCount + idx];
+                fNew[6] = fStarIn[8u * cellCount + idx];
+            } else if (y == Ny - 1) {
+                fNew[4] = fStarIn[2u * cellCount + idx];
+                fNew[7] = fStarIn[5u * cellCount + idx];
+                fNew[8] = fStarIn[6u * cellCount + idx];
+            }
         } else {
-            float feqOut[9];
-            computeEquilibrium(1.0, vec2(0.0, clamp(uL.y, -0.25, 0.25)), feqOut);
-            fNew[3] = feqOut[3];
-            fNew[6] = feqOut[6];
-            fNew[7] = feqOut[7];
+            if (y == 0) {
+                fNew[2] = fStarIn[4u * cellCount + idx];
+                fNew[5] = fStarIn[8u * cellCount + idx];
+                fNew[6] = fStarIn[7u * cellCount + idx];
+            } else if (y == Ny - 1) {
+                fNew[4] = fStarIn[2u * cellCount + idx];
+                fNew[7] = fStarIn[6u * cellCount + idx];
+                fNew[8] = fStarIn[5u * cellCount + idx];
+            }
+        }
+
+        // Left Boundary (x == 0): Regularized Zou-He velocity inlet (Latt & Chopard 2008)
+        if (x == 0) {
+            float uIn = pc.inletUx;
+            if (pc.boundaryMode == 2u) {
+                float yn = (float(y) + 0.5) / float(Ny);
+                uIn = 4.0 * pc.inletUx * yn * (1.0 - yn);
+            }
+            float rhoIn = (fNew[0] + fNew[2] + fNew[4] + 2.0 * (fNew[3] + fNew[6] + fNew[7])) / max(1.0 - uIn, 0.1);
+            float feqIn[9];
+            computeEquilibrium(rhoIn, vec2(uIn, 0.0), feqIn);
+            float fneq[9];
+            fneq[0] = fNew[0] - feqIn[0];
+            fneq[2] = fNew[2] - feqIn[2];
+            fneq[3] = fNew[3] - feqIn[3];
+            fneq[4] = fNew[4] - feqIn[4];
+            fneq[6] = fNew[6] - feqIn[6];
+            fneq[7] = fNew[7] - feqIn[7];
+            fneq[1] = fneq[3];
+            fneq[5] = fneq[7];
+            fneq[8] = fneq[6];
+            float pxx = 0.0, pyy = 0.0, pxy = 0.0;
+            for (int ii = 0; ii < 9; ++ii) {
+                pxx += float(C[ii].x * C[ii].x) * fneq[ii];
+                pyy += float(C[ii].y * C[ii].y) * fneq[ii];
+                pxy += float(C[ii].x * C[ii].y) * fneq[ii];
+            }
+            for (int ii = 0; ii < 9; ++ii) {
+                float qxx = float(C[ii].x * C[ii].x) - (1.0 / 3.0);
+                float qyy = float(C[ii].y * C[ii].y) - (1.0 / 3.0);
+                float qxy = float(C[ii].x * C[ii].y);
+                fNew[ii] = feqIn[ii] + 4.5 * W[ii] * (qxx * pxx + qyy * pyy + 2.0 * qxy * pxy);
+            }
+        }
+
+        // Right Boundary (x == Nx - 1): Lou et al. (2013) convective outflow
+        if (x == Nx - 1 && Nx >= 2) {
+            uint leftIdx = uint(y) * pc.width + uint(Nx - 2);
+            float rhoL = 0.0;
+            vec2 jL = vec2(0.0);
+            for (int i = 0; i < 9; ++i) {
+                float fi = fStarIn[uint(i) * cellCount + leftIdx];
+                rhoL += fi;
+                jL += vec2(C[i]) * fi;
+            }
+            vec2 uL = jL / max(rhoL, 1e-4);
+            float lambda = (pc.boundaryMode == 2u)
+                ? clamp((2.0 / 3.0) * pc.inletUx, 0.005, 0.30)
+                : clamp(max(uL.x, pc.inletUx), 0.01, 0.35);
+            float invOnePlusL = 1.0 / (1.0 + lambda);
+            fNew[3] = (fPrev[3] + lambda * fStarIn[3u * cellCount + leftIdx]) * invOnePlusL;
+            fNew[6] = (fPrev[6] + lambda * fStarIn[6u * cellCount + leftIdx]) * invOnePlusL;
+            fNew[7] = (fPrev[7] + lambda * fStarIn[7u * cellCount + leftIdx]) * invOnePlusL;
         }
     }
 
+    float rhoCell = 0.0;
     for (int i = 0; i < 9; ++i) {
         fOut[uint(i) * cellCount + idx] = fNew[i];
+        rhoCell += fNew[i];
     }
+    float outMass = (pc.recordMass != 0u) ? rhoCell : 0.0;
     if (pc.accumulateForce != 0u) {
-        forceCells[idx] += localForce;
+        forceCells[idx] += vec4(localForce, localTorque, outMass);
     } else {
-        forceCells[idx] = localForce;
+        forceCells[idx] = vec4(localForce, localTorque, outMass);
     }
 }

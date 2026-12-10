@@ -1,0 +1,378 @@
+#version 450
+#include "lbm_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform SdfPushConstants {
+    uint width;
+    uint height;
+    uint opType;       // 0=Clear, 1=SetPolygon, 2=SetCylinder, 3=ApplyStrokes
+    uint pass;         // 0=rasterize SDF + solidMask, 1=compute linkQ[8] + 18-cell halo
+    uint vertexCount;
+    uint strokeCount;
+    uint protectWalls;
+    float cylCenterX;
+    float cylCenterY;
+    float cylRadius;
+    float bboxMinX;
+    float bboxMinY;
+    float bboxMaxX;
+    float bboxMaxY;
+} pc;
+
+layout(std430, binding = 0) buffer SolidMaskBuf { uint solidMask[]; };
+layout(std430, binding = 1) buffer LinkQBuf { float linkQ[]; };
+layout(r32f, binding = 2) uniform image2D sdfImg;
+layout(std430, binding = 3) readonly buffer PolygonBuf { vec2 polyVerts[]; };
+layout(std430, binding = 4) readonly buffer StrokeBuf { SdfStroke strokes[]; };
+
+bool isWallProtected(int x) {
+    return (pc.protectWalls != 0u) && (x <= 2 || x >= int(pc.width) - 3);
+}
+
+bool inStrokeBox(int x, int y, SdfStroke st, int extraPad) {
+    float r = max(st.radius, 1.0);
+    int pad = int(ceil(r)) + 20 + extraPad;
+    int minX = int(floor(min(st.p0.x, st.p1.x))) - pad;
+    int minY = int(floor(min(st.p0.y, st.p1.y))) - pad;
+    int maxX = int(ceil(max(st.p0.x, st.p1.x))) + pad;
+    int maxY = int(ceil(max(st.p0.y, st.p1.y))) + pad;
+    return (x >= minX && x <= maxX && y >= minY && y <= maxY);
+}
+
+float distancePointToSegmentSq(vec2 p, vec2 a, vec2 b) {
+    vec2 ab = b - a;
+    float lenSq = dot(ab, ab);
+    if (lenSq <= 1e-12) {
+        vec2 d = p - a;
+        return dot(d, d);
+    }
+    float t = clamp(dot(p - a, ab) / lenSq, 0.0, 1.0);
+    vec2 proj = a + t * ab;
+    vec2 d = p - proj;
+    return dot(d, d);
+}
+
+bool raySegmentIntersect(vec2 p, vec2 d, vec2 a, vec2 b, out float outT) {
+    vec2 v = b - a;
+    float denom = d.x * v.y - d.y * v.x;
+    if (abs(denom) < 1e-9) {
+        outT = 0.0;
+        return false;
+    }
+    vec2 ap = a - p;
+    float t = (ap.x * v.y - ap.y * v.x) / denom;
+    float u = (ap.x * d.y - ap.y * d.x) / denom;
+    if (t >= 0.0 && t < 1.0 && u >= -1e-6 && u <= 1.0 + 1e-6) {
+        outT = t;
+        return true;
+    }
+    outT = 0.0;
+    return false;
+}
+
+bool pointInPolygon(vec2 p, uint nVerts) {
+    bool inside = false;
+    uint j = nVerts - 1u;
+    for (uint i = 0u; i < nVerts; j = i++) {
+        vec2 a = polyVerts[j];
+        vec2 b = polyVerts[i];
+        bool intersect = ((a.y > p.y) != (b.y > p.y)) &&
+                         (p.x < (b.x - a.x) * (p.y - a.y) / ((b.y - a.y) + 1e-12) + a.x);
+        if (intersect) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+void runPass0(int x, int y, uint idx) {
+    uint oldMask = solidMask[idx];
+    vec2 p = vec2(float(x), float(y));
+
+    // opType 0: Clear
+    if (pc.opType == 0u || (pc.opType == 1u && pc.vertexCount < 3u)) {
+        if (oldMask == 1u || oldMask == 2u) {
+            solidMask[idx] = 2u;
+        } else {
+            solidMask[idx] = 0u;
+        }
+        imageStore(sdfImg, ivec2(x, y), vec4(1000.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // opType 1: SetPolygon
+    if (pc.opType == 1u) {
+        bool hasBbox = (pc.bboxMaxX >= pc.bboxMinX && pc.bboxMaxY >= pc.bboxMinY);
+        const float pad = 24.0;
+        bool inBbox = !hasBbox ||
+            (p.x >= floor(pc.bboxMinX) - pad && p.x <= ceil(pc.bboxMaxX) + pad &&
+             p.y >= floor(pc.bboxMinY) - pad && p.y <= ceil(pc.bboxMaxY) + pad);
+
+        if (!inBbox) {
+            solidMask[idx] = (oldMask == 1u || oldMask == 2u) ? 2u : 0u;
+            imageStore(sdfImg, ivec2(x, y), vec4(1000.0, 0.0, 0.0, 0.0));
+            return;
+        }
+
+        if (isWallProtected(x)) {
+            solidMask[idx] = (oldMask == 1u || oldMask == 2u) ? 2u : 0u;
+            imageStore(sdfImg, ivec2(x, y), vec4(10.0, 0.0, 0.0, 0.0));
+            return;
+        }
+
+        uint nVerts = pc.vertexCount;
+        float minDistSq = 1e30;
+        uint j = nVerts - 1u;
+        for (uint i = 0u; i < nVerts; j = i++) {
+            vec2 a = polyVerts[j];
+            vec2 b = polyVerts[i];
+            float minSx = min(a.x, b.x);
+            float maxSx = max(a.x, b.x);
+            float minSy = min(a.y, b.y);
+            float maxSy = max(a.y, b.y);
+            float dx = (p.x < minSx) ? (minSx - p.x) : ((p.x > maxSx) ? (p.x - maxSx) : 0.0);
+            float dy = (p.y < minSy) ? (minSy - p.y) : ((p.y > maxSy) ? (p.y - maxSy) : 0.0);
+            if (dx * dx + dy * dy >= minDistSq) {
+                continue;
+            }
+            float d2 = distancePointToSegmentSq(p, a, b);
+            minDistSq = min(minDistSq, d2);
+        }
+
+        bool inside = pointInPolygon(p, nVerts);
+        float dist = sqrt(minDistSq);
+        float sdfVal = inside ? -dist : dist;
+        imageStore(sdfImg, ivec2(x, y), vec4(sdfVal, 0.0, 0.0, 0.0));
+
+        if (inside) {
+            solidMask[idx] = 1u;
+        } else {
+            solidMask[idx] = (oldMask == 1u || oldMask == 2u) ? 2u : 0u;
+        }
+        return;
+    }
+
+    // opType 2: SetCylinder
+    if (pc.opType == 2u) {
+        if (isWallProtected(x)) {
+            solidMask[idx] = (oldMask == 1u || oldMask == 2u) ? 2u : 0u;
+            imageStore(sdfImg, ivec2(x, y), vec4(10.0, 0.0, 0.0, 0.0));
+            return;
+        }
+        float r = max(pc.cylRadius, 1.0);
+        vec2 center = vec2(pc.cylCenterX, pc.cylCenterY);
+        float d = length(p - center) - r;
+        imageStore(sdfImg, ivec2(x, y), vec4(d, 0.0, 0.0, 0.0));
+        if (d <= 0.0) {
+            solidMask[idx] = 1u;
+        } else {
+            solidMask[idx] = (oldMask == 1u || oldMask == 2u) ? 2u : 0u;
+        }
+        return;
+    }
+
+    // opType 3: ApplyStrokes
+    if (pc.opType == 3u) {
+        if (isWallProtected(x) || pc.strokeCount == 0u) {
+            return;
+        }
+        float curSdf = imageLoad(sdfImg, ivec2(x, y)).r;
+        bool wasSolid = (oldMask == 1u);
+        bool touched = false;
+
+        for (uint s = 0u; s < pc.strokeCount; ++s) {
+            SdfStroke st = strokes[s];
+            if (!inStrokeBox(x, y, st, 0)) {
+                continue;
+            }
+            touched = true;
+            float r = max(st.radius, 1.0);
+            float dCapsule = sqrt(distancePointToSegmentSq(p, st.p0, st.p1)) - r;
+            if (st.erase != 0u) {
+                curSdf = max(curSdf, -dCapsule);
+            } else {
+                curSdf = min(curSdf, dCapsule);
+            }
+        }
+
+        if (!touched) {
+            return;
+        }
+
+        imageStore(sdfImg, ivec2(x, y), vec4(curSdf, 0.0, 0.0, 0.0));
+        bool nowSolid = (curSdf <= 0.0);
+        if (!wasSolid && nowSolid) {
+            solidMask[idx] = 1u;
+        } else if (wasSolid && !nowSolid) {
+            solidMask[idx] = 2u;
+        }
+    }
+}
+
+void runPass1(int x, int y, uint idx, uint cellCount) {
+    int Nx = int(pc.width);
+    int Ny = int(pc.height);
+
+    // opType 0: Clear
+    if (pc.opType == 0u || (pc.opType == 1u && pc.vertexCount < 3u)) {
+        for (int dir = 0; dir < 8; ++dir) {
+            linkQ[uint(dir) * cellCount + idx] = -1.0;
+        }
+        return;
+    }
+
+    // opType 3: ApplyStrokes -> restrict updates to stroke bounding boxes so distant
+    // analytical ray-polygon / ray-circle linkQ values are preserved intact.
+    if (pc.opType == 3u) {
+        if (pc.strokeCount == 0u) {
+            return;
+        }
+        bool inLinkRegion = false;
+        for (uint s = 0u; s < pc.strokeCount; ++s) {
+            if (inStrokeBox(x, y, strokes[s], 1)) {
+                inLinkRegion = true;
+                break;
+            }
+        }
+        if (!inLinkRegion) {
+            return;
+        }
+
+        if (solidMask[idx] == 0u && !isWallProtected(x)) {
+            float d = imageLoad(sdfImg, ivec2(x, y)).r;
+            if (d > 0.0 && d <= 18.0) {
+                for (uint s = 0u; s < pc.strokeCount; ++s) {
+                    SdfStroke st = strokes[s];
+                    if (st.erase == 0u && inStrokeBox(x, y, st, 0)) {
+                        solidMask[idx] = 3u;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (solidMask[idx] == 1u) {
+        for (int dir = 0; dir < 8; ++dir) {
+            linkQ[uint(dir) * cellCount + idx] = -1.0;
+        }
+        return;
+    }
+
+    vec2 p = vec2(float(x), float(y));
+
+    if (pc.opType == 1u) {
+        // Exact ray-polygon intersection along each link vector C[dir + 1]
+        bool hasBbox = (pc.bboxMaxX >= pc.bboxMinX && pc.bboxMaxY >= pc.bboxMinY);
+        const float pad = 25.0;
+        bool inBbox = !hasBbox ||
+            (p.x >= floor(pc.bboxMinX) - pad && p.x <= ceil(pc.bboxMaxX) + pad &&
+             p.y >= floor(pc.bboxMinY) - pad && p.y <= ceil(pc.bboxMaxY) + pad);
+
+        if (!inBbox) {
+            for (int dir = 0; dir < 8; ++dir) {
+                linkQ[uint(dir) * cellCount + idx] = -1.0;
+            }
+            return;
+        }
+
+        uint nVerts = pc.vertexCount;
+        float sf = imageLoad(sdfImg, ivec2(x, y)).r;
+        for (int dir = 0; dir < 8; ++dir) {
+            ivec2 nb = ivec2(x, y) + C[dir + 1];
+            if (nb.x < 0 || nb.x >= Nx || nb.y < 0 || nb.y >= Ny) {
+                linkQ[uint(dir) * cellCount + idx] = -1.0;
+                continue;
+            }
+            uint nIdx = uint(nb.y) * pc.width + uint(nb.x);
+            if (solidMask[nIdx] != 1u) {
+                linkQ[uint(dir) * cellCount + idx] = -1.0;
+                continue;
+            }
+
+            vec2 d = vec2(C[dir + 1]);
+            float bestT = 1e30;
+            bool hit = false;
+            uint j = nVerts - 1u;
+            for (uint i = 0u; i < nVerts; j = i++) {
+                float t = 0.0;
+                if (raySegmentIntersect(p, d, polyVerts[j], polyVerts[i], t)) {
+                    if (t < bestT) {
+                        bestT = t;
+                        hit = true;
+                    }
+                }
+            }
+            if (!hit) {
+                float ss = imageLoad(sdfImg, nb).r;
+                float denom = sf - ss;
+                bestT = (denom > 1e-6) ? (sf / denom) : 0.5;
+            }
+            linkQ[uint(dir) * cellCount + idx] = clamp(bestT, 0.0, 0.9999);
+        }
+        return;
+    }
+
+    if (pc.opType == 2u) {
+        // Exact analytical ray-circle intersection
+        float r = max(pc.cylRadius, 1.0);
+        vec2 rel = p - vec2(pc.cylCenterX, pc.cylCenterY);
+        float c = dot(rel, rel) - r * r;
+        for (int dir = 0; dir < 8; ++dir) {
+            ivec2 nb = ivec2(x, y) + C[dir + 1];
+            if (nb.x < 0 || nb.x >= Nx || nb.y < 0 || nb.y >= Ny) {
+                linkQ[uint(dir) * cellCount + idx] = -1.0;
+                continue;
+            }
+            uint nIdx = uint(nb.y) * pc.width + uint(nb.x);
+            if (solidMask[nIdx] != 1u) {
+                linkQ[uint(dir) * cellCount + idx] = -1.0;
+                continue;
+            }
+            vec2 ci = vec2(C[dir + 1]);
+            float a = dot(ci, ci);
+            float b = dot(rel, ci);
+            float disc = max(b * b - a * c, 0.0);
+            float q = (-b - sqrt(disc)) / a;
+            linkQ[uint(dir) * cellCount + idx] = clamp(q, 0.0, 0.9999);
+        }
+        return;
+    }
+
+    // opType 3: ApplyStrokes -> SDF-interpolated link fractions matching SdfGrid::recomputeLinkQRegion
+    float sf = max(imageLoad(sdfImg, ivec2(x, y)).r, 0.0);
+    for (int dir = 0; dir < 8; ++dir) {
+        ivec2 nb = ivec2(x, y) + C[dir + 1];
+        if (nb.x < 0 || nb.x >= Nx || nb.y < 0 || nb.y >= Ny) {
+            linkQ[uint(dir) * cellCount + idx] = -1.0;
+            continue;
+        }
+        uint nIdx = uint(nb.y) * pc.width + uint(nb.x);
+        if (solidMask[nIdx] != 1u) {
+            linkQ[uint(dir) * cellCount + idx] = -1.0;
+        } else {
+            float ss = min(imageLoad(sdfImg, nb).r, 0.0);
+            float denom = sf - ss;
+            float q = (denom > 1e-6) ? (sf / denom) : 0.5;
+            linkQ[uint(dir) * cellCount + idx] = clamp(q, 0.0, 0.9999);
+        }
+    }
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= int(pc.width) || y >= int(pc.height)) {
+        return;
+    }
+
+    uint cellCount = pc.width * pc.height;
+    uint idx = uint(y) * pc.width + uint(x);
+
+    if (pc.pass == 0u) {
+        runPass0(x, y, idx);
+    } else {
+        runPass1(x, y, idx, cellCount);
+    }
+}

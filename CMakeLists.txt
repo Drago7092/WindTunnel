@@ -97,16 +97,21 @@ file(MAKE_DIRECTORY "${SHADER_OUTPUT_DIR}")
 
 set(SHADER_SOURCES
     "${SHADER_SOURCE_DIR}/lbm_init.comp"
-    "${SHADER_SOURCE_DIR}/lbm_collide.comp"
-    "${SHADER_SOURCE_DIR}/lbm_stream.comp"
+    "${SHADER_SOURCE_DIR}/lbm_step_aa.comp"
     "${SHADER_SOURCE_DIR}/lbm_reduce.comp"
     "${SHADER_SOURCE_DIR}/lbm_macro_smoke.comp"
     "${SHADER_SOURCE_DIR}/lbm_refill.comp"
+    "${SHADER_SOURCE_DIR}/lbm_sdf.comp"
+    "${SHADER_SOURCE_DIR}/lbm_cp_profile.comp"
+    "${SHADER_SOURCE_DIR}/lbm_lic.comp"
     "${SHADER_SOURCE_DIR}/tunnel.vert"
     "${SHADER_SOURCE_DIR}/tunnel.frag"
 )
 
-set(SHADER_COMMON "${SHADER_SOURCE_DIR}/lbm_common.glsl")
+set(SHADER_COMMON
+    "${SHADER_SOURCE_DIR}/lbm_common.glsl"
+    "${SHADER_SOURCE_DIR}/lbm_bc.glsl"
+)
 set(COMPILED_SHADERS)
 
 foreach(SHADER_PATH ${SHADER_SOURCES})
@@ -191,4 +196,22 @@ if(WINDTUNNEL_BUILD_TESTS)
         WINDTUNNEL_SHADER_DIR="${SHADER_OUTPUT_DIR}"
     )
     add_test(NAME LbmGpuStabilityTests COMMAND test_lbm_gpu)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmarks/test_cfd_benchmarks.cpp")
+        add_executable(test_cfd_benchmarks
+            tests/benchmarks/test_cfd_benchmarks.cpp
+            src/vulkan/VulkanContext.cpp
+            src/sim/LbmSolver.cpp
+        )
+        add_dependencies(test_cfd_benchmarks WindTunnelShaders)
+        target_include_directories(test_cfd_benchmarks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(test_cfd_benchmarks PRIVATE windtunnel_core glfw glm::glm Vulkan::Vulkan)
+        target_compile_definitions(test_cfd_benchmarks PRIVATE
+            GLM_FORCE_RADIANS
+            GLM_FORCE_DEPTH_ZERO_TO_ONE
+            WINDTUNNEL_SHADER_DIR="${SHADER_OUTPUT_DIR}"
+        )
+        add_test(NAME CfdVerificationBenchmarks COMMAND test_cfd_benchmarks)
+        set_tests_properties(CfdVerificationBenchmarks PROPERTIES LABELS "benchmark")
+    endif()
 endif()

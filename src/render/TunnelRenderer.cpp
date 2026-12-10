@@ -1,23 +1,24 @@
 #include "render/TunnelRenderer.hpp"
 
 #include <array>
+#include <cstring>
 
 namespace wt {
 
 TunnelRenderer::TunnelRenderer(const VulkanContext& context, const Swapchain& swapchain, const LbmSolver& solver)
     : ctx_(context) {
     constexpr std::array<VkDescriptorPoolSize, 1> poolSizes = {{
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16}
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32}
     }};
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.maxSets = 4;
+    poolInfo.maxSets = 8;
     poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();
     WT_VK_CHECK(vkCreateDescriptorPool(ctx_.device(), &poolInfo, nullptr, &descriptorPool_));
 
-    std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
-    for (uint32_t i = 0; i < 3; ++i) {
+    std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
+    for (uint32_t i = 0; i < 4; ++i) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].descriptorCount = 1;
@@ -30,20 +31,39 @@ TunnelRenderer::TunnelRenderer(const VulkanContext& context, const Swapchain& sw
     layoutInfo.pBindings = bindings.data();
     WT_VK_CHECK(vkCreateDescriptorSetLayout(ctx_.device(), &layoutInfo, nullptr, &setLayout_));
 
-    std::array<VkDescriptorSetLayout, 2> layouts = {setLayout_, setLayout_};
+    std::array<VkDescriptorSetLayout, 4> layouts = {setLayout_, setLayout_, setLayout_, setLayout_};
     VkDescriptorSetAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     allocInfo.descriptorPool = descriptorPool_;
-    allocInfo.descriptorSetCount = 2;
+    allocInfo.descriptorSetCount = static_cast<uint32_t>(layouts.size());
     allocInfo.pSetLayouts = layouts.data();
     WT_VK_CHECK(vkAllocateDescriptorSets(ctx_.device(), &allocInfo, descriptorSets_.data()));
 
-    createPipeline(swapchain.renderPass());
+    VkPushConstantRange pcRange{};
+    pcRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcRange.offset = 0;
+    pcRange.size = sizeof(RenderPushConstants);
+
+    VkPipelineLayoutCreateInfo pipeLayoutInfo{};
+    pipeLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipeLayoutInfo.setLayoutCount = 1;
+    pipeLayoutInfo.pSetLayouts = &setLayout_;
+    pipeLayoutInfo.pushConstantRangeCount = 1;
+    pipeLayoutInfo.pPushConstantRanges = &pcRange;
+    WT_VK_CHECK(vkCreatePipelineLayout(ctx_.device(), &pipeLayoutInfo, nullptr, &pipelineLayout_));
+
+    pipeline_ = createGraphicsPipeline(swapchain.renderPass());
     updateSolverDescriptors(solver);
 }
 
 TunnelRenderer::~TunnelRenderer() {
     ctx_.waitIdle();
+    if (offscreenPipeline_ != VK_NULL_HANDLE) {
+        vkDestroyPipeline(ctx_.device(), offscreenPipeline_, nullptr);
+    }
+    if (offscreenRenderPass_ != VK_NULL_HANDLE) {
+        vkDestroyRenderPass(ctx_.device(), offscreenRenderPass_, nullptr);
+    }
     if (pipeline_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(ctx_.device(), pipeline_, nullptr);
     }
@@ -58,7 +78,7 @@ TunnelRenderer::~TunnelRenderer() {
     }
 }
 
-void TunnelRenderer::createPipeline(VkRenderPass renderPass) {
+VkPipeline TunnelRenderer::createGraphicsPipeline(VkRenderPass renderPass) {
     VkShaderModule vertModule = ctx_.createShaderModule(VulkanContext::resolveShaderPath("tunnel.vert"));
     VkShaderModule fragModule = ctx_.createShaderModule(VulkanContext::resolveShaderPath("tunnel.frag"));
 
@@ -116,19 +136,6 @@ void TunnelRenderer::createPipeline(VkRenderPass renderPass) {
     dynamicInfo.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
     dynamicInfo.pDynamicStates = dynamicStates.data();
 
-    VkPushConstantRange pcRange{};
-    pcRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    pcRange.offset = 0;
-    pcRange.size = sizeof(RenderPushConstants);
-
-    VkPipelineLayoutCreateInfo layoutInfo{};
-    layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layoutInfo.setLayoutCount = 1;
-    layoutInfo.pSetLayouts = &setLayout_;
-    layoutInfo.pushConstantRangeCount = 1;
-    layoutInfo.pPushConstantRanges = &pcRange;
-    WT_VK_CHECK(vkCreatePipelineLayout(ctx_.device(), &layoutInfo, nullptr, &pipelineLayout_));
-
     VkGraphicsPipelineCreateInfo pipeInfo{};
     pipeInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     pipeInfo.stageCount = static_cast<uint32_t>(stages.size());
@@ -144,10 +151,57 @@ void TunnelRenderer::createPipeline(VkRenderPass renderPass) {
     pipeInfo.renderPass = renderPass;
     pipeInfo.subpass = 0;
 
-    WT_VK_CHECK(vkCreateGraphicsPipelines(ctx_.device(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &pipeline_));
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    WT_VK_CHECK(vkCreateGraphicsPipelines(ctx_.device(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &pipeline));
 
     vkDestroyShaderModule(ctx_.device(), vertModule, nullptr);
     vkDestroyShaderModule(ctx_.device(), fragModule, nullptr);
+    return pipeline;
+}
+
+void TunnelRenderer::ensureOffscreenResources() {
+    if (offscreenRenderPass_ == VK_NULL_HANDLE) {
+        VkAttachmentDescription colorAttachment{};
+        colorAttachment.format = VK_FORMAT_R8G8B8A8_UNORM;
+        colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        colorAttachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+        VkAttachmentReference colorRef{};
+        colorRef.attachment = 0;
+        colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &colorRef;
+
+        VkSubpassDependency dependency{};
+        dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dependency.dstSubpass = 0;
+        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependency.srcAccessMask = 0;
+        dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        VkRenderPassCreateInfo rpInfo{};
+        rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpInfo.attachmentCount = 1;
+        rpInfo.pAttachments = &colorAttachment;
+        rpInfo.subpassCount = 1;
+        rpInfo.pSubpasses = &subpass;
+        rpInfo.dependencyCount = 1;
+        rpInfo.pDependencies = &dependency;
+
+        WT_VK_CHECK(vkCreateRenderPass(ctx_.device(), &rpInfo, nullptr, &offscreenRenderPass_));
+    }
+    if (offscreenPipeline_ == VK_NULL_HANDLE) {
+        offscreenPipeline_ = createGraphicsPipeline(offscreenRenderPass_);
+    }
 }
 
 void TunnelRenderer::updateSolverDescriptors(const LbmSolver& solver) {
@@ -156,27 +210,32 @@ void TunnelRenderer::updateSolverDescriptors(const LbmSolver& solver) {
 
     for (uint32_t s = 0; s < 2; ++s) {
         const auto& smoke = solver.smokeImage(s);
+        for (uint32_t l = 0; l < 2; ++l) {
+            const auto& lic = solver.licImage(l);
+            const uint32_t setIdx = (s << 1u) | l;
 
-        std::array<VkDescriptorImageInfo, 3> infos{};
-        infos[0] = {macro.sampler, macro.view, VK_IMAGE_LAYOUT_GENERAL};
-        infos[1] = {smoke.sampler, smoke.view, VK_IMAGE_LAYOUT_GENERAL};
-        infos[2] = {sdf.sampler, sdf.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            std::array<VkDescriptorImageInfo, 4> infos{};
+            infos[0] = {macro.sampler, macro.view, VK_IMAGE_LAYOUT_GENERAL};
+            infos[1] = {smoke.sampler, smoke.view, VK_IMAGE_LAYOUT_GENERAL};
+            infos[2] = {sdf.sampler, sdf.view, VK_IMAGE_LAYOUT_GENERAL};
+            infos[3] = {lic.sampler, lic.view, VK_IMAGE_LAYOUT_GENERAL};
 
-        std::array<VkWriteDescriptorSet, 3> writes{};
-        for (uint32_t b = 0; b < 3; ++b) {
-            writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[b].dstSet = descriptorSets_[s];
-            writes[b].dstBinding = b;
-            writes[b].descriptorCount = 1;
-            writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[b].pImageInfo = &infos[b];
+            std::array<VkWriteDescriptorSet, 4> writes{};
+            for (uint32_t b = 0; b < 4; ++b) {
+                writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[b].dstSet = descriptorSets_[setIdx];
+                writes[b].dstBinding = b;
+                writes[b].descriptorCount = 1;
+                writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[b].pImageInfo = &infos[b];
+            }
+            vkUpdateDescriptorSets(ctx_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
         }
-        vkUpdateDescriptorSets(ctx_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }
 }
 
-void TunnelRenderer::recordDraw(VkCommandBuffer cmd, VkExtent2D extent, uint32_t smokeIdx,
-                                const RenderPushConstants& pc) {
+void TunnelRenderer::recordDrawWithPipeline(VkCommandBuffer cmd, VkPipeline pipeline, VkExtent2D extent,
+                                            uint32_t smokeIdx, uint32_t licIdx, const RenderPushConstants& pc) {
     VkViewport viewport{};
     viewport.x = 0.0f;
     viewport.y = 0.0f;
@@ -189,11 +248,90 @@ void TunnelRenderer::recordDraw(VkCommandBuffer cmd, VkExtent2D extent, uint32_t
     VkRect2D scissor{{0, 0}, extent};
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    const uint32_t setIdx = ((smokeIdx & 1u) << 1u) | (licIdx & 1u);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                            0, 1, &descriptorSets_[smokeIdx & 1u], 0, nullptr);
+                            0, 1, &descriptorSets_[setIdx], 0, nullptr);
     vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
     vkCmdDraw(cmd, 3, 1, 0, 0);
+}
+
+void TunnelRenderer::recordDraw(VkCommandBuffer cmd, VkExtent2D extent, uint32_t smokeIdx, uint32_t licIdx,
+                                const RenderPushConstants& pc) {
+    recordDrawWithPipeline(cmd, pipeline_, extent, smokeIdx, licIdx, pc);
+}
+
+std::vector<uint8_t> TunnelRenderer::captureOffscreenRgba8(const LbmSolver& solver, uint32_t width, uint32_t height,
+                                                           const RenderPushConstants& pc) {
+    ensureOffscreenResources();
+
+    ImageResource offscreenImg{};
+    ctx_.createImage2D(width, height, VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                       offscreenImg, false);
+
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VkFramebufferCreateInfo fbInfo{};
+    fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbInfo.renderPass = offscreenRenderPass_;
+    fbInfo.attachmentCount = 1;
+    fbInfo.pAttachments = &offscreenImg.view;
+    fbInfo.width = width;
+    fbInfo.height = height;
+    fbInfo.layers = 1;
+    WT_VK_CHECK(vkCreateFramebuffer(ctx_.device(), &fbInfo, nullptr, &framebuffer));
+
+    const VkDeviceSize byteSize = static_cast<VkDeviceSize>(width) * height * 4;
+    BufferResource readbackBuf{};
+    ctx_.createBuffer(byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      readbackBuf, true);
+
+    VkCommandBuffer cmd = ctx_.beginSingleTimeCommands();
+
+    VkClearValue clearColor{};
+    clearColor.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+    VkRenderPassBeginInfo rpInfo{};
+    rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpInfo.renderPass = offscreenRenderPass_;
+    rpInfo.framebuffer = framebuffer;
+    rpInfo.renderArea = {{0, 0}, {width, height}};
+    rpInfo.clearValueCount = 1;
+    rpInfo.pClearValues = &clearColor;
+
+    vkCmdBeginRenderPass(cmd, &rpInfo, VK_SUBPASS_CONTENTS_INLINE);
+    recordDrawWithPipeline(cmd, offscreenPipeline_, {width, height},
+                           solver.currentSmokeIndex(), solver.currentLicIndex(), pc);
+    vkCmdEndRenderPass(cmd);
+
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+
+    VkBufferImageCopy copyRegion{};
+    copyRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copyRegion.imageSubresource.mipLevel = 0;
+    copyRegion.imageSubresource.baseArrayLayer = 0;
+    copyRegion.imageSubresource.layerCount = 1;
+    copyRegion.imageExtent = {width, height, 1};
+    vkCmdCopyImageToBuffer(cmd, offscreenImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           readbackBuf.buffer, 1, &copyRegion);
+
+    ctx_.endSingleTimeCommands(cmd);
+
+    std::vector<uint8_t> pixels(static_cast<size_t>(byteSize));
+    std::memcpy(pixels.data(), readbackBuf.mapped, static_cast<size_t>(byteSize));
+
+    ctx_.destroyBuffer(readbackBuf);
+    vkDestroyFramebuffer(ctx_.device(), framebuffer, nullptr);
+    ctx_.destroyImage(offscreenImg);
+
+    return pixels;
 }
 
 } // namespace wt

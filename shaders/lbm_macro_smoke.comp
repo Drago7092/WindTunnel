@@ -15,6 +15,22 @@ layout(push_constant) uniform PushConstants {
     float smokeDt;
     uint clearSmoke;
     uint accumulateForce;
+    uint validationMode;
+    uint boundaryMode;
+    uint recordMass;
+    float refCenterX;
+    float refCenterY;
+    uint stepParity;
+    uint turbulenceModel;
+    uint licEnabled;
+    float nu0;
+    float chord;
+    float chordMinX;
+    float chordMaxX;
+    float chordMinY;
+    float chordMaxY;
+    float aoaRad;
+    uint cpBins;
 } pc;
 
 layout(std430, binding = 0) readonly buffer PopBuf { float fBuf[]; };
@@ -25,6 +41,30 @@ layout(r32f, binding = 4) writeonly uniform image2D smokeWrite;
 
 shared vec2 sVel[18][18];
 
+void readCanonicalPopulations(int x, int y, uint idx, uint cellCount, out float f[9]) {
+    if (pc.stepParity == 0u) {
+        for (int i = 0; i < 9; ++i) {
+            f[i] = fBuf[uint(i) * cellCount + idx];
+        }
+    } else {
+        f[0] = fBuf[idx];
+        for (int k = 1; k < 9; ++k) {
+            int i = OPP[k];
+            ivec2 xn = ivec2(x, y) + C[i];
+            if (xn.x >= 0 && xn.x < int(pc.width) && xn.y >= 0 && xn.y < int(pc.height)) {
+                uint nIdx = uint(xn.y) * pc.width + uint(xn.x);
+                if (solidMask[nIdx] != 1u) {
+                    f[k] = fBuf[uint(i) * cellCount + nIdx];
+                } else {
+                    f[k] = fBuf[uint(k) * cellCount + idx];
+                }
+            } else {
+                f[k] = fBuf[uint(k) * cellCount + idx];
+            }
+        }
+    }
+}
+
 vec2 computeCellVelocity(int x, int y, uint cellCount) {
     int cx = clamp(x, 0, int(pc.width) - 1);
     int cy = clamp(y, 0, int(pc.height) - 1);
@@ -32,14 +72,12 @@ vec2 computeCellVelocity(int x, int y, uint cellCount) {
     if (solidMask[idx] == 1u) {
         return vec2(0.0);
     }
-    float rho = 0.0;
-    vec2 j = vec2(0.0);
-    for (int i = 0; i < 9; ++i) {
-        float fi = fBuf[uint(i) * cellCount + idx];
-        rho += fi;
-        j += vec2(C[i]) * fi;
-    }
-    return j / max(rho, 1e-4);
+    float f[9];
+    readCanonicalPopulations(cx, cy, idx, cellCount, f);
+    float rho;
+    vec2 u;
+    computeMacroscopic(f, rho, u);
+    return u;
 }
 
 void main() {
@@ -59,14 +97,9 @@ void main() {
         uint idx = uint(y) * pc.width + uint(x);
         isSolid = (solidMask[idx] == 1u);
         if (!isSolid) {
-            rho = 0.0;
-            vec2 j = vec2(0.0);
-            for (int i = 0; i < 9; ++i) {
-                float fi = fBuf[uint(i) * cellCount + idx];
-                rho += fi;
-                j += vec2(C[i]) * fi;
-            }
-            u = j / max(rho, 1e-4);
+            float f[9];
+            readCanonicalPopulations(x, y, idx, cellCount, f);
+            computeMacroscopic(f, rho, u);
         }
     }
     sVel[ly][lx] = u;
@@ -103,8 +136,10 @@ void main() {
     // Passive scalar smoke advection (semi-Lagrangian backtrace)
     float smoke = 0.0;
     if (!isSolid) {
-        vec2 backPos = (vec2(float(x), float(y)) + 0.5 - u * pc.smokeDt) / vec2(float(pc.width), float(pc.height));
-        smoke = texture(smokeRead, clamp(backPos, vec2(0.0), vec2(1.0))).r * 0.9992;
+        if (pc.clearSmoke == 0u) {
+            vec2 backPos = (vec2(float(x), float(y)) + 0.5 - u * pc.smokeDt) / vec2(float(pc.width), float(pc.height));
+            smoke = texture(smokeRead, clamp(backPos, vec2(0.0), vec2(1.0))).r * 0.9992;
+        }
 
         // Smoke rake emitters near inlet
         if (x >= 2 && x <= 5) {

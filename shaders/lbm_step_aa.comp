@@ -1,0 +1,352 @@
+#version 450
+#include "lbm_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint kValidationMode = 0u;
+layout(constant_id = 1) const uint kTurbulenceModel = 1u;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    float inletUx;
+    float sNu;
+    float sBulk;
+    float sEps;
+    float sGhost;
+    uint stepCount;
+    float smokeDt;
+    uint clearSmoke;
+    uint accumulateForce;
+    uint validationMode;
+    uint boundaryMode;
+    uint recordMass;
+    float refCenterX;
+    float refCenterY;
+    uint stepParity;
+    uint turbulenceModel;
+    uint licEnabled;
+    float nu0;
+    float chord;
+    float chordMinX;
+    float chordMaxX;
+    float chordMinY;
+    float chordMaxY;
+    float aoaRad;
+    uint cpBins;
+} pc;
+
+layout(std430, binding = 0) buffer PopBuf { float fBuf[]; };
+layout(std430, binding = 1) readonly buffer SolidMaskBuf { uint solidMask[]; };
+layout(std430, binding = 2) readonly buffer LinkQBuf { float linkQ[]; };
+layout(std430, binding = 3) buffer ForceCellBuf { vec4 forceCells[]; };
+layout(std430, binding = 4) readonly buffer VelInBuf { vec2 velIn[]; };
+layout(std430, binding = 5) writeonly buffer VelOutBuf { vec2 velOut[]; };
+layout(r32f, binding = 6) readonly uniform image2D sdfImg;
+layout(std430, binding = 7) readonly buffer OutletInBuf { vec4 outletIn[]; };
+layout(std430, binding = 8) writeonly buffer OutletOutBuf { vec4 outletOut[]; };
+
+#include "lbm_bc.glsl"
+
+shared vec2 sVel[18][18];
+
+vec2 loadVelClamped(int x, int y) {
+    int cx = clamp(x, 0, int(pc.width) - 1);
+    int cy = clamp(y, 0, int(pc.height) - 1);
+    uint cIdx = uint(cy) * pc.width + uint(cx);
+    if (solidMask[cIdx] == 1u) {
+        return vec2(0.0);
+    }
+    return velIn[cIdx];
+}
+
+// Musker (1979) continuous smooth profile u+(y+) from viscous sublayer through log-law
+float muskerUPlus(float yPlus) {
+    float yp = max(yPlus, 0.0);
+    float term1 = 5.424 * atan((2.0 * yp - 8.15) / 16.7);
+    float num = pow(yp + 10.6, 9.6);
+    float den = yp * yp - 8.15 * yp + 86.0;
+    float term2 = log(max(num / (den * den), 1e-12)) * 0.4342944819; // log10
+    return max(term1 + term2 - 3.507, 0.0);
+}
+
+// Equilibrium Musker Wall Function + Van Driest outer boundary-layer mixing length (Re up to 1e6).
+float computeWallFuncNuT(int x, int y, vec2 u, float s2, float nu0) {
+    float d = imageLoad(sdfImg, ivec2(x, y)).r;
+    float dOuter = clamp(0.08 * pc.chord, 8.0, 20.0);
+    if (d <= 0.0 || d > dOuter) {
+        return 0.0;
+    }
+
+    int Nx = int(pc.width);
+    int Ny = int(pc.height);
+    float dx = imageLoad(sdfImg, ivec2(min(x + 1, Nx - 1), y)).r -
+               imageLoad(sdfImg, ivec2(max(x - 1, 0), y)).r;
+    float dy = imageLoad(sdfImg, ivec2(x, min(y + 1, Ny - 1))).r -
+               imageLoad(sdfImg, ivec2(x, max(y - 1, 0))).r;
+    vec2 grad = vec2(dx, dy);
+    float gLen = length(grad);
+    if (gLen < 1e-5) {
+        return 0.0;
+    }
+    vec2 n = grad / gLen;
+    vec2 uTan = u - dot(u, n) * n;
+    float ut = length(uTan);
+    float dw = max(d, 0.35);
+
+    if (ut < 1e-6) {
+        return 0.0;
+    }
+
+    // Laminar check: if Re_y = ut * dw / nu0 <= 12, viscous sublayer holds (nuT = 0)
+    float reY = (ut * dw) / max(nu0, 1e-8);
+    if (reY <= 12.0) {
+        return 0.0;
+    }
+
+    // Solve uTau * muskerUPlus(dw * uTau / nu0) = ut via bounded bisection
+    float lo = sqrt((nu0 * ut) / dw) * 0.25;
+    float hi = ut;
+    for (int it = 0; it < 7; ++it) {
+        float mid = 0.5 * (lo + hi);
+        float fMid = mid * muskerUPlus((dw * mid) / max(nu0, 1e-8)) - ut;
+        if (fMid < 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    float uTau = 0.5 * (lo + hi);
+    float yPlus = (dw * uTau) / max(nu0, 1e-8);
+
+    // 1. Inner wall-layer eddy viscosity matching equilibrium wall shear rho * uTau^2
+    float nuTWall = 0.0;
+    if (d <= 2.5) {
+        float nuEffWall = (uTau * uTau * dw) / ut;
+        float wallBlend = 1.0 - smoothstep(1.2, 2.5, d);
+        nuTWall = max(nuEffWall - nu0, 0.0) * wallBlend;
+    }
+
+    // 2. Outer turbulent boundary-layer eddy viscosity (Van Driest damped Prandtl mixing length)
+    float vanDriest = 1.0 - exp(-yPlus / 26.0);
+    float lm = min(0.41 * dw * vanDriest, 0.09 * dOuter);
+    float strainMag = sqrt(2.0 * s2);
+    float outerFade = 1.0 - smoothstep(0.5 * dOuter, dOuter, d);
+    float nuTMix = lm * lm * strainMag * outerFade;
+
+    return min(max(nuTWall, nuTMix), 0.04);
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int lx = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) + 1;
+    int Nx = int(pc.width);
+    int Ny = int(pc.height);
+    uint cellCount = pc.width * pc.height;
+
+    bool inBounds = (x < Nx && y < Ny);
+    uint idx = inBounds ? (uint(y) * pc.width + uint(x)) : 0u;
+    bool isSolid = inBounds ? (solidMask[idx] == 1u) : true;
+
+    // 1. Preload shared-memory velocity halo for WALE LES (dead-code eliminated when Laminar/Validation)
+    if (kValidationMode == 0u && kTurbulenceModel != 0u) {
+        sVel[ly][lx] = (inBounds && !isSolid) ? velIn[idx] : vec2(0.0);
+        if (gl_LocalInvocationID.x == 0u) {
+            sVel[ly][0] = loadVelClamped(x - 1, y);
+        }
+        if (gl_LocalInvocationID.x == 15u || x == Nx - 1) {
+            sVel[ly][lx + 1] = loadVelClamped(x + 1, y);
+        }
+        if (gl_LocalInvocationID.y == 0u) {
+            sVel[0][lx] = loadVelClamped(x, y - 1);
+        }
+        if (gl_LocalInvocationID.y == 15u || y == Ny - 1) {
+            sVel[ly + 1][lx] = loadVelClamped(x, y + 1);
+        }
+        barrier();
+    }
+
+    if (!inBounds) {
+        return;
+    }
+
+    if (isSolid) {
+        if (kValidationMode == 0u && kTurbulenceModel != 0u) {
+            velOut[idx] = vec2(0.0);
+        }
+        if (pc.accumulateForce == 0u) {
+            forceCells[idx] = vec4(0.0);
+        }
+        return;
+    }
+
+    // 2. AA-pattern gather
+    float f[9];
+    if (pc.stepParity == 0u) {
+        for (int i = 0; i < 9; ++i) {
+            f[i] = fBuf[uint(i) * cellCount + idx];
+        }
+    } else {
+        f[0] = fBuf[idx];
+        for (int k = 1; k < 9; ++k) {
+            int i = OPP[k];
+            ivec2 xn = ivec2(x, y) + C[i];
+            if (xn.x < 0 || xn.x >= Nx || xn.y < 0 || xn.y >= Ny) {
+                f[k] = fBuf[uint(k) * cellCount + idx];
+            } else {
+                uint nIdx = uint(xn.y) * pc.width + uint(xn.x);
+                if (solidMask[nIdx] != 1u) {
+                    f[k] = fBuf[uint(i) * cellCount + nIdx];
+                } else {
+                    f[k] = fBuf[uint(k) * cellCount + idx];
+                }
+            }
+        }
+    }
+
+    vec2 localForce = vec2(0.0);
+    float localTorque = 0.0;
+
+    // 3. Pre-collision BCs (q < 0.5 Bouzidi, Zou-He inlet, Lou convective outflow)
+    if (pc.stepCount > 0u) {
+        bcPreCollision(x, y, idx, cellCount, f, localForce, localTorque);
+    }
+
+    // 4. Macroscopic moments + Interactive limiter (disabled in Validation Mode)
+    float rho;
+    vec2 u;
+    computeMacroscopic(f, rho, u);
+
+    if (kValidationMode == 0u) {
+        float speed = length(u);
+        if (speed > 0.45) {
+            u *= (0.45 / speed);
+        }
+    }
+
+    // 5. Viscosity & Turbulence Closure (Validation Mode: strictly laminar nu0, nuT = 0)
+    float nu0 = (pc.nu0 > 0.0) ? pc.nu0 : max((1.0 / max(pc.sNu, 0.5) - 0.5) / 3.0, 1e-7);
+    float nuT = 0.0;
+
+    if (kValidationMode == 0u && kTurbulenceModel != 0u) {
+        float gxx = 0.5 * (sVel[ly][lx + 1].x - sVel[ly][lx - 1].x);
+        float gxy = 0.5 * (sVel[ly + 1][lx].x - sVel[ly - 1][lx].x);
+        float gyx = 0.5 * (sVel[ly][lx + 1].y - sVel[ly][lx - 1].y);
+        float gyy = 0.5 * (sVel[ly + 1][lx].y - sVel[ly - 1][lx].y);
+
+        float sXX = gxx;
+        float sYY = gyy;
+        float sXY = 0.5 * (gxy + gyx);
+        float s2 = max(sXX * sXX + sYY * sYY + 2.0 * sXY * sXY, 0.0);
+
+        float sdXX = 0.5 * (gxx * gxx - gyy * gyy);
+        float sdXY = (gxx + gyy) * sXY;
+        float sd2 = max(2.0 * (sdXX * sdXX + sdXY * sdXY), 0.0);
+
+        const float Cw = 0.325;
+        float sd1 = sqrt(sd2);
+        float sd1_2 = sqrt(sd1);
+        float s1 = sqrt(s2);
+        float num = sd2 * sd1;
+        float den = s2 * s2 * s1 + sd2 * sd1_2;
+        if (den > 1e-18) {
+            nuT = min((Cw * Cw * num) / den, 0.04);
+        }
+
+        if (kTurbulenceModel == 2u && pc.boundaryMode == 0u) {
+            float nuWall = computeWallFuncNuT(x, y, u, s2, nu0);
+            nuT = max(nuT, nuWall);
+        }
+    }
+
+    float tauEff = 0.5 + 3.0 * (nu0 + nuT);
+    float omegaNu = 1.0 / max(tauEff, 0.50002);
+    float omegaBulk = pc.sBulk;
+    float omega3 = 1.0;
+    float omega4 = 1.0;
+
+    // 6. Outer acoustic sponges (strictly disabled in Validation Mode)
+    if (kValidationMode == 0u && pc.boundaryMode == 0u) {
+        uint ux = uint(x);
+        uint uy = uint(y);
+
+        float spongeOut = 0.0;
+        if (pc.width > 64u && ux >= pc.width - 20u) {
+            float t = float(ux - (pc.width - 20u)) / 20.0;
+            spongeOut = t * t * (3.0 - 2.0 * t);
+        }
+        float spongeWall = 0.0;
+        if (pc.height > 48u) {
+            float tBot = (uy < 16u) ? float(16u - uy) / 16.0 : 0.0;
+            float tTop = (uy >= pc.height - 16u) ? float(uy - (pc.height - 16u) + 1u) / 16.0 : 0.0;
+            float tw = max(tBot, tTop);
+            spongeWall = max(spongeWall, tw * tw * (3.0 - 2.0 * tw));
+        }
+        if (pc.width > 48u && ux > 0u && ux < 16u) {
+            float tx = float(16u - ux) / 16.0;
+            spongeWall = max(spongeWall, tx * tx * (3.0 - 2.0 * tx));
+        }
+
+        float spongeAcoustic = max(spongeOut, spongeWall);
+        omegaBulk = mix(omegaBulk, 0.65, spongeAcoustic * 0.85);
+        omegaNu   = mix(omegaNu,   1.45, spongeOut * 0.65);
+
+        if (spongeAcoustic > 0.0) {
+            float damp = spongeOut * 0.04 + spongeWall * 0.03;
+            rho = mix(rho, 1.0, damp);
+            u.y = mix(u.y, 0.0, spongeWall * 0.03);
+        }
+    }
+
+    // 7. Collision Operator:
+    //    - Validation Mode (kValidationMode != 0): exact Ginzburg TRT-MRT (exact Bouzidi/channel accuracy)
+    //    - Interactive Mode (kValidationMode == 0): D2Q9 Cumulant (stable down to tau -> 0.50002, Re=1e6)
+    float fStar[9];
+    if (kValidationMode != 0u) {
+        float m[9];
+        toMoments(f, m);
+        float jx = m[3];
+        float jy = m[5];
+        float invRho = 1.0 / rho;
+        float j2 = jx * jx + jy * jy;
+
+        float meq1 = -2.0 * rho + 3.0 * j2 * invRho;
+        float meq2 =  rho - 3.0 * j2 * invRho;
+        float meq4 = -jx;
+        float meq6 = -jy;
+        float meq7 = (jx * jx - jy * jy) * invRho;
+        float meq8 = (jx * jy) * invRho;
+
+        m[1] -= pc.sBulk  * (m[1] - meq1);
+        m[2] -= pc.sEps   * (m[2] - meq2);
+        m[4] -= pc.sGhost * (m[4] - meq4);
+        m[6] -= pc.sGhost * (m[6] - meq6);
+        m[7] -= omegaNu   * (m[7] - meq7);
+        m[8] -= omegaNu   * (m[8] - meq8);
+        toPopulations(m, fStar);
+    } else {
+        collideCumulantD2Q9(f, rho, u, omegaNu, omegaBulk, omega3, omega4, fStar);
+    }
+
+    // Store post-collision velocity for next step's WALE stencil
+    if (kValidationMode == 0u && kTurbulenceModel != 0u) {
+        velOut[idx] = u;
+    }
+
+    // 8. Post-collision AA write + q >= 0.5 Bouzidi + Wall BCs + Outlet staging
+    bcPostCollision(x, y, idx, cellCount, f, fStar, localForce, localTorque);
+
+    // 9. Accumulate MEM Force/Torque and instantaneous Mass (skip RMW on interior cells)
+    bool hasForce = (localForce.x != 0.0 || localForce.y != 0.0 || localTorque != 0.0);
+    if (pc.accumulateForce == 0u) {
+        float outMass = (pc.recordMass != 0u) ? rho : 0.0;
+        forceCells[idx] = vec4(localForce, localTorque, outMass);
+    } else if (hasForce) {
+        float outMass = (pc.recordMass != 0u) ? rho : 0.0;
+        forceCells[idx] += vec4(localForce, localTorque, outMass);
+    } else if (pc.recordMass != 0u) {
+        forceCells[idx].w = rho;
+    }
+}

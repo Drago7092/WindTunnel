@@ -8,14 +8,20 @@
 #include <array>
 #include <deque>
 #include <string>
+#include <vector>
 
 struct GLFWwindow;
 
 namespace wt {
 
 struct UIState {
-    // NACA Airfoil Generator (live updates always active)
+    // Airfoil Generator (NACA or Selig/Lednicer .dat)
     char nacaCode[16] = "2412";
+    char datFilePath[512] = "";
+    bool useDatAirfoil = false;
+    std::string loadedDatName;
+    std::vector<glm::vec2> loadedUnitDatPolygon;
+
     float aoaDegrees = 5.0f;
     float chordRatio = 0.18f; // Fraction of grid width
     float centerXRatio = 0.40f;
@@ -24,6 +30,7 @@ struct UIState {
 
     // Telemetry Display
     bool showRawForces = false;
+    bool invertCpAxis = true;
 
     // Draw Tools
     DrawToolMode drawMode = DrawToolMode::None;
@@ -35,6 +42,7 @@ struct UIState {
 
 struct UIActions {
     bool placeAirfoil = false;
+    bool loadDatFile = false;
     bool clearDomain = false;
     bool resetAll = false;
     bool resetFlow = false;
@@ -57,18 +65,28 @@ struct ProbeReadout {
 struct TelemetrySnapshot {
     float cl = 0.0f;
     float cd = 0.0f;
+    float cm = 0.0f;
     float clRaw = 0.0f;
     float cdRaw = 0.0f;
     float lOverD = 0.0f;
+    float strouhal = 0.0f;
+    float blockageRatio = 0.0f;
     float speedMps = 0.0f;
     float mach = 0.0f;
+    float reynolds = 2000.0f;
     float latticeUx = 0.0f;
     float latticeMach = 0.0f;
     float nu = 0.0f;
     float tauNu = 0.5f;
+    float massDrift = 0.0f;
     float fps = 0.0f;
     float mlups = 0.0f;
+    float gpuSubstepsMs = 0.0f;
+    float gpuMsPerSubstep = 0.0f;
+    float gpuMlups = 0.0f;
     uint64_t totalSteps = 0;
+    bool hasCpProfile = false;
+    std::array<CpBinSample, kCpProfileBins> cpProfile{};
 };
 
 class OverlayUI {

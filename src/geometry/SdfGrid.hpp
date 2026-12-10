@@ -27,6 +27,9 @@ public:
     // Replaces geometry with a closed airfoil polygon (computing exact sub-grid link distances q).
     bool setAirfoilPolygon(const std::vector<glm::vec2>& polygon);
 
+    // Replaces geometry with an analytical circular cylinder and exact sub-grid link fractions q.
+    void setCylinder(glm::vec2 center, float radius);
+
     // Applies a swept-capsule brush or eraser stroke in grid coordinates.
     // Returns true if any cell solid state changed and needs GPU upload.
     bool applyStroke(glm::vec2 p0, glm::vec2 p1, float radius, bool erase);

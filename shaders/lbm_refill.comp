@@ -15,12 +15,79 @@ layout(push_constant) uniform PushConstants {
     float smokeDt;
     uint clearSmoke;
     uint accumulateForce;
+    uint validationMode;
+    uint boundaryMode;
+    uint recordMass;
+    float refCenterX;
+    float refCenterY;
+    uint stepParity;
+    uint turbulenceModel;
+    uint licEnabled;
+    float nu0;
+    float chord;
+    float chordMinX;
+    float chordMaxX;
+    float chordMinY;
+    float chordMaxY;
+    float aoaRad;
+    uint cpBins;
 } pc;
 
 layout(std430, binding = 0) buffer PopBufA { float fA[]; };
-layout(std430, binding = 1) buffer PopBufB { float fB[]; };
-layout(std430, binding = 2) buffer SolidMaskBuf { uint solidMask[]; };
-layout(binding = 3) uniform sampler2D sdfTex;
+layout(std430, binding = 1) buffer SolidMaskBuf { uint solidMask[]; };
+layout(binding = 2) uniform sampler2D sdfTex;
+layout(std430, binding = 3) writeonly buffer VelBuf0 { vec2 vel0[]; };
+layout(std430, binding = 4) writeonly buffer VelBuf1 { vec2 vel1[]; };
+
+void readCanonicalCell(int x, int y, uint cellCount, out float f[9]) {
+    int Nx = int(pc.width);
+    int Ny = int(pc.height);
+    uint idx = uint(y) * pc.width + uint(x);
+    if (pc.stepParity == 0u) {
+        for (int i = 0; i < 9; ++i) {
+            f[i] = fA[uint(i) * cellCount + idx];
+        }
+    } else {
+        f[0] = fA[idx];
+        for (int k = 1; k < 9; ++k) {
+            int i = OPP[k];
+            ivec2 xn = ivec2(x, y) + C[i];
+            if (xn.x >= 0 && xn.x < Nx && xn.y >= 0 && xn.y < Ny) {
+                uint nIdx = uint(xn.y) * pc.width + uint(xn.x);
+                if (solidMask[nIdx] != 1u) {
+                    f[k] = fA[uint(i) * cellCount + nIdx];
+                    continue;
+                }
+            }
+            f[k] = fA[uint(k) * cellCount + idx];
+        }
+    }
+}
+
+void writeCanonicalCell(int x, int y, uint cellCount, in float feq[9]) {
+    int Nx = int(pc.width);
+    int Ny = int(pc.height);
+    uint idx = uint(y) * pc.width + uint(x);
+    if (pc.stepParity == 0u) {
+        for (int i = 0; i < 9; ++i) {
+            fA[uint(i) * cellCount + idx] = feq[i];
+        }
+    } else {
+        fA[idx] = feq[0];
+        for (int k = 1; k < 9; ++k) {
+            int i = OPP[k];
+            ivec2 xn = ivec2(x, y) + C[i];
+            if (xn.x >= 0 && xn.x < Nx && xn.y >= 0 && xn.y < Ny) {
+                uint nIdx = uint(xn.y) * pc.width + uint(xn.x);
+                if (solidMask[nIdx] != 1u) {
+                    fA[uint(i) * cellCount + nIdx] = feq[k];
+                    continue;
+                }
+            }
+            fA[uint(k) * cellCount + idx] = feq[k];
+        }
+    }
+}
 
 void main() {
     int x = int(gl_GlobalInvocationID.x);
@@ -36,7 +103,7 @@ void main() {
     uint flag = solidMask[idx];
 
     if (flag == 2u) {
-        // Newly uncovered cell (eraser): refill from valid surrounding fluid neighbors
+        // Newly uncovered cell (eraser / geometry move): refill from valid surrounding fluid neighbors
         float rhoSum = 0.0;
         vec2 jSum = vec2(0.0);
         int count = 0;
@@ -46,12 +113,13 @@ void main() {
             if (nb.x >= 0 && nb.x < Nx && nb.y >= 0 && nb.y < Ny) {
                 uint nbIdx = uint(nb.y) * pc.width + uint(nb.x);
                 if (solidMask[nbIdx] == 0u) {
+                    float fNb[9];
+                    readCanonicalCell(nb.x, nb.y, cellCount, fNb);
                     float r = 0.0;
                     vec2 j = vec2(0.0);
                     for (int i = 0; i < 9; ++i) {
-                        float fi = fA[uint(i) * cellCount + nbIdx];
-                        r += fi;
-                        j += vec2(C[i]) * fi;
+                        r += fNb[i];
+                        j += vec2(C[i]) * fNb[i];
                     }
                     rhoSum += r;
                     jSum += j;
@@ -60,28 +128,23 @@ void main() {
             }
         }
 
-        float rho = (count > 0) ? max(rhoSum / float(count), 1e-4) : 1.0;
+        float rho = (count > 0) ? clamp(rhoSum / float(count), 0.5, 1.5) : 1.0;
         vec2 u = (count > 0) ? (jSum / max(rhoSum, 1e-4)) : vec2(pc.inletUx, 0.0);
 
         float feq[9];
         computeEquilibrium(rho, u, feq);
-        for (int i = 0; i < 9; ++i) {
-            uint off = uint(i) * cellCount + idx;
-            fA[off] = feq[i];
-            fB[off] = feq[i];
-        }
+        writeCanonicalCell(x, y, cellCount, feq);
+        vel0[idx] = u;
+        vel1[idx] = u;
+        memoryBarrierBuffer();
         solidMask[idx] = 0u;
     } else if (flag == 3u) {
         // Fluid halo around newly painted solid: project out wall-normal velocity to prevent blast wave
-        float rho = 0.0;
-        vec2 j = vec2(0.0);
-        for (int i = 0; i < 9; ++i) {
-            float fi = fA[uint(i) * cellCount + idx];
-            rho += fi;
-            j += vec2(C[i]) * fi;
-        }
-        rho = max(rho, 1e-4);
-        vec2 u = j / rho;
+        float fCur[9];
+        readCanonicalCell(x, y, cellCount, fCur);
+        float rho;
+        vec2 u;
+        computeMacroscopic(fCur, rho, u);
 
         ivec2 p = ivec2(x, y);
         float d = texelFetch(sdfTex, p, 0).r;
@@ -108,11 +171,10 @@ void main() {
 
         float feq[9];
         computeEquilibrium(rho, u, feq);
-        for (int i = 0; i < 9; ++i) {
-            uint off = uint(i) * cellCount + idx;
-            fA[off] = feq[i];
-            fB[off] = feq[i];
-        }
+        writeCanonicalCell(x, y, cellCount, feq);
+        vel0[idx] = u;
+        vel1[idx] = u;
+        memoryBarrierBuffer();
         solidMask[idx] = 0u;
     }
 }

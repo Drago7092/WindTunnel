@@ -15,14 +15,40 @@ layout(push_constant) uniform PushConstants {
     float smokeDt;
     uint clearSmoke;
     uint accumulateForce;
+    uint validationMode;
+    uint boundaryMode;
+    uint recordMass;
+    float refCenterX;
+    float refCenterY;
+    uint stepParity;
+    uint turbulenceModel;
+    uint licEnabled;
+    float nu0;
+    float chord;
+    float chordMinX;
+    float chordMaxX;
+    float chordMinY;
+    float chordMaxY;
+    float aoaRad;
+    uint cpBins;
 } pc;
 
 layout(std430, binding = 0) writeonly buffer PopBufA { float fA[]; };
-layout(std430, binding = 1) writeonly buffer PopBufB { float fB[]; };
-layout(std430, binding = 2) readonly buffer SolidMaskBuf { uint solidMask[]; };
-layout(rgba32f, binding = 3) writeonly uniform image2D macroImg;
-layout(r32f, binding = 4) writeonly uniform image2D smokeImg0;
-layout(r32f, binding = 5) writeonly uniform image2D smokeImg1;
+layout(std430, binding = 1) readonly buffer SolidMaskBuf { uint solidMask[]; };
+layout(rgba32f, binding = 2) writeonly uniform image2D macroImg;
+layout(r32f, binding = 3) writeonly uniform image2D smokeImg0;
+layout(r32f, binding = 4) writeonly uniform image2D smokeImg1;
+layout(std430, binding = 5) writeonly buffer VelBuf0 { vec2 vel0[]; };
+layout(std430, binding = 6) writeonly buffer VelBuf1 { vec2 vel1[]; };
+layout(r32f, binding = 7) writeonly uniform image2D licImg0;
+layout(r32f, binding = 8) writeonly uniform image2D licImg1;
+
+float hashNoise(uvec2 p) {
+    uint h = p.x * 374761393u + p.y * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= (h >> 16u);
+    return float(h & 0x00FFFFFFu) / float(0x01000000u);
+}
 
 void main() {
     uint x = gl_GlobalInvocationID.x;
@@ -35,19 +61,39 @@ void main() {
     uint idx = y * pc.width + x;
     bool isSolid = (solidMask[idx] == 1u);
 
+    vec2 u = vec2(0.0);
+    if (!isSolid) {
+        if (pc.boundaryMode == 1u) {
+            // Lid-driven cavity: fluid starts at rest except moving top lid
+            if (y == pc.height - 1u && x > 0u && x < pc.width - 1u) {
+                u = vec2(pc.inletUx, 0.0);
+            }
+        } else if (pc.boundaryMode == 2u) {
+            // Parabolic Poiseuille channel flow
+            float yn = (float(y) + 0.5) / float(pc.height);
+            u = vec2(4.0 * pc.inletUx * yn * (1.0 - yn), 0.0);
+        } else {
+            u = vec2(pc.inletUx, 0.0);
+        }
+    }
+
     float feq[9];
-    vec2 u = isSolid ? vec2(0.0) : vec2(pc.inletUx, 0.0);
     computeEquilibrium(1.0, u, feq);
 
     for (int i = 0; i < 9; ++i) {
-        uint offset = uint(i) * cellCount + idx;
-        fA[offset] = feq[i];
-        fB[offset] = feq[i];
+        fA[uint(i) * cellCount + idx] = feq[i];
     }
+
+    vel0[idx] = u;
+    vel1[idx] = u;
 
     imageStore(macroImg, ivec2(x, y), vec4(u.x, u.y, 0.0, 0.0));
     if (pc.clearSmoke != 0u) {
         imageStore(smokeImg0, ivec2(x, y), vec4(0.0));
         imageStore(smokeImg1, ivec2(x, y), vec4(0.0));
     }
+
+    float n0 = hashNoise(uvec2(x, y));
+    imageStore(licImg0, ivec2(x, y), vec4(n0, 0.0, 0.0, 1.0));
+    imageStore(licImg1, ivec2(x, y), vec4(n0, 0.0, 0.0, 1.0));
 }

@@ -1,0 +1,204 @@
+#version 450
+#include "lbm_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    float inletUx;
+    float sNu;
+    float sBulk;
+    float sEps;
+    float sGhost;
+    uint stepCount;
+    float smokeDt;
+    uint clearSmoke;
+    uint accumulateForce;
+    uint validationMode;
+    uint boundaryMode;
+    uint recordMass;
+    float refCenterX;
+    float refCenterY;
+    uint stepParity;
+    uint turbulenceModel;
+    uint licEnabled;
+    float nu0;
+    float chord;
+    float chordMinX;
+    float chordMaxX;
+    float chordMinY;
+    float chordMaxY;
+    float aoaRad;
+    uint cpBins;
+} pc;
+
+layout(rgba32f, binding = 0) readonly uniform image2D macroImg;
+layout(r32f, binding = 1) readonly uniform image2D sdfImg;
+layout(std430, binding = 2) writeonly buffer CpProfileBuf { CpBinSample cpBins[]; };
+
+float sampleSdfBilinear(vec2 pos) {
+    int Nx = int(pc.width);
+    int Ny = int(pc.height);
+    vec2 c = clamp(pos, vec2(0.0), vec2(float(Nx - 1), float(Ny - 1)));
+    int x0 = int(floor(c.x));
+    int y0 = int(floor(c.y));
+    int x1 = min(x0 + 1, Nx - 1);
+    int y1 = min(y0 + 1, Ny - 1);
+    vec2 f = c - vec2(float(x0), float(y0));
+
+    float d00 = imageLoad(sdfImg, ivec2(x0, y0)).r;
+    float d10 = imageLoad(sdfImg, ivec2(x1, y0)).r;
+    float d01 = imageLoad(sdfImg, ivec2(x0, y1)).r;
+    float d11 = imageLoad(sdfImg, ivec2(x1, y1)).r;
+    return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+}
+
+// Bilinear pressure sample excluding solid cells (sdf <= 0) to prevent solid-cell contamination.
+bool sampleFluidDeltaRho(vec2 pos, out float outDeltaRho) {
+    int Nx = int(pc.width);
+    int Ny = int(pc.height);
+    if (pos.x < 0.0 || pos.x > float(Nx - 1) || pos.y < 0.0 || pos.y > float(Ny - 1)) {
+        outDeltaRho = 0.0;
+        return false;
+    }
+    int x0 = int(floor(pos.x));
+    int y0 = int(floor(pos.y));
+    int x1 = min(x0 + 1, Nx - 1);
+    int y1 = min(y0 + 1, Ny - 1);
+    vec2 f = pos - vec2(float(x0), float(y0));
+
+    float w00 = (1.0 - f.x) * (1.0 - f.y);
+    float w10 = f.x * (1.0 - f.y);
+    float w01 = (1.0 - f.x) * f.y;
+    float w11 = f.x * f.y;
+
+    ivec2 pts[4] = ivec2[4](ivec2(x0, y0), ivec2(x1, y0), ivec2(x0, y1), ivec2(x1, y1));
+    float ws[4]  = float[4](w00, w10, w01, w11);
+
+    float sum = 0.0;
+    float wSum = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        if (imageLoad(sdfImg, pts[k]).r > 0.0) {
+            sum += ws[k] * imageLoad(macroImg, pts[k]).z;
+            wSum += ws[k];
+        }
+    }
+    if (wSum > 1e-4) {
+        outDeltaRho = sum / wSum;
+        return true;
+    }
+    outDeltaRho = 0.0;
+    return false;
+}
+
+float computeFarFieldDeltaRhoRef(float xGrid) {
+    if (pc.boundaryMode != 0u || pc.width < 16u || pc.height < 64u) {
+        return 0.0;
+    }
+    int Nx = int(pc.width);
+    int Ny = int(pc.height);
+    int refUpX = min(int(0.06 * float(Nx)), Nx - 1);
+    int refDnX = min(int(0.94 * float(Nx)), Nx - 1);
+    int refY0 = min(24, Ny - 1);
+    int refY1 = (Ny > 25) ? (Ny - 25) : 0;
+
+    float pUp = 0.5 * (imageLoad(macroImg, ivec2(refUpX, refY0)).z +
+                       imageLoad(macroImg, ivec2(refUpX, refY1)).z);
+    float pDn = 0.5 * (imageLoad(macroImg, ivec2(refDnX, refY0)).z +
+                       imageLoad(macroImg, ivec2(refDnX, refY1)).z);
+
+    float xNorm = clamp(xGrid / max(float(Nx), 1.0), 0.0, 1.0);
+    float t = clamp((xNorm - 0.20) / (0.72 - 0.20), 0.0, 1.0);
+    float s = t * t * (3.0 - 2.0 * t);
+    return mix(pUp, pDn, s);
+}
+
+bool sampleSurfaceCp(vec2 basePos, vec2 marchDir, float halfSpan, out float outCp) {
+    outCp = 0.0;
+    int Nx = int(pc.width);
+    int Ny = int(pc.height);
+    const float stepSize = 0.5;
+
+    float sPrev = halfSpan;
+    float dPrev = sampleSdfBilinear(basePos + sPrev * marchDir);
+
+    for (float s = halfSpan - stepSize; s >= -halfSpan; s -= stepSize) {
+        vec2 p = basePos + s * marchDir;
+        if (p.x < 1.0 || p.x > float(Nx - 2) || p.y < 1.0 || p.y > float(Ny - 2)) {
+            sPrev = s;
+            dPrev = 1.0;
+            continue;
+        }
+        float d = sampleSdfBilinear(p);
+        if (dPrev > 0.0 && d <= 0.0) {
+            float denom = dPrev - d;
+            float frac = (denom > 1e-5) ? clamp(dPrev / denom, 0.0, 1.0) : 0.5;
+            float sSurf = mix(sPrev, s, frac);
+            vec2 pSurf = basePos + sSurf * marchDir;
+
+            // Compute outward wall normal from SDF gradient
+            vec2 grad = vec2(
+                sampleSdfBilinear(pSurf + vec2(1.0, 0.0)) - sampleSdfBilinear(pSurf - vec2(1.0, 0.0)),
+                sampleSdfBilinear(pSurf + vec2(0.0, 1.0)) - sampleSdfBilinear(pSurf - vec2(0.0, 1.0))
+            );
+            float gLen = length(grad);
+            vec2 nOut = (gLen > 1e-4) ? (grad / gLen) : marchDir;
+            vec2 pFluid = pSurf + 1.15 * nOut;
+
+            float deltaRho = 0.0;
+            if (!sampleFluidDeltaRho(pFluid, deltaRho)) {
+                if (!sampleFluidDeltaRho(pSurf + 1.5 * marchDir, deltaRho)) {
+                    return false;
+                }
+            }
+            float deltaRhoRef = computeFarFieldDeltaRhoRef(pFluid.x);
+            float u2 = max(pc.inletUx * pc.inletUx, 1e-7);
+            outCp = (2.0 * (deltaRho - deltaRhoRef)) / (3.0 * u2);
+            return true;
+        }
+        sPrev = s;
+        dPrev = d;
+    }
+    return false;
+}
+
+void main() {
+    uint bin = gl_GlobalInvocationID.x;
+    uint numBins = max(pc.cpBins, 1u);
+    if (bin >= numBins) {
+        return;
+    }
+
+    CpBinSample sampleOut;
+    sampleOut.cpUpper = 0.0;
+    sampleOut.cpLower = 0.0;
+    sampleOut.hasUpper = 0u;
+    sampleOut.hasLower = 0u;
+
+    if (pc.chord > 4.0 && pc.boundaryMode != 1u) {
+        // AirfoilGenerator rotates (xc - 0.25)*chord, yc*chord by -aoaRad around (refCenterX, refCenterY)
+        float c = cos(pc.aoaRad);
+        float s = sin(pc.aoaRad);
+        vec2 dirChord = vec2(c, -s);
+        vec2 dirUp    = vec2(s,  c);
+
+        float xFrac = (float(bin) + 0.5) / float(numBins);
+        vec2 pChord = vec2(pc.refCenterX, pc.refCenterY) + ((xFrac - 0.25) * pc.chord) * dirChord;
+        float halfSpan = max(0.35 * pc.chord, 16.0);
+
+        float cpUp = 0.0;
+        if (sampleSurfaceCp(pChord, dirUp, halfSpan, cpUp)) {
+            sampleOut.cpUpper = cpUp;
+            sampleOut.hasUpper = 1u;
+        }
+
+        float cpLo = 0.0;
+        if (sampleSurfaceCp(pChord, -dirUp, halfSpan, cpLo)) {
+            sampleOut.cpLower = cpLo;
+            sampleOut.hasLower = 1u;
+        }
+    }
+
+    cpBins[bin] = sampleOut;
+}

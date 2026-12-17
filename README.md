@@ -1,6 +1,6 @@
 # Vulkan 2D Aerodynamics Wind Tunnel
 
-Real-time 2D GPU aerodynamics wind tunnel simulator written in **C++20** and **Vulkan** (compute + graphics), featuring a **single-buffer AA-pattern D2Q9 Cumulant LBM** solver with **second-order Bouzidi curved boundaries**, GPU **Wen (2014) Momentum Exchange Method (MEM)** aerodynamic force reduction, analytical **NACA 4/5-digit** & **Selig/Lednicer `.dat`** airfoil import, GPU compute SDF & brush/eraser editing, **LIC Streamlines**, and live **Dear ImGui + ImPlot** telemetry (including chordwise $C_p(x/c)$).
+Real-time 2D GPU aerodynamics wind tunnel simulator written in **C++20** and **Vulkan** (compute + graphics), featuring a **single-buffer AA-pattern D2Q9 Cumulant LBM** solver with **second-order Bouzidi curved boundaries**, GPU **Wen (2014) Momentum Exchange Method (MEM)** aerodynamic force reduction, analytical **NACA 4/5-digit** & **Selig/Lednicer `.dat`** airfoil import, GPU compute SDF & brush/eraser editing, **LIC Streamlines**, and live **Dear ImGui + ImPlot** telemetry (including chordwise $C_{p(x/c)}$).
 
 ![Vulkan 2D Aerodynamics Wind Tunnel](docs/velocity.png)
 

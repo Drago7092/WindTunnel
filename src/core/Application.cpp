@@ -201,6 +201,24 @@ Application::Application() {
             headlessOutDir_ = arg.substr(std::strlen("--headless-verify="));
         } else if (arg == "--steps" && i + 1 < args.size()) {
             headlessSteps_ = static_cast<uint32_t>(std::max(10, std::atoi(args[++i].c_str())));
+        } else if (arg == "--re" && i + 1 < args.size()) {
+            headlessHasCustomRe_ = true;
+            headlessRe_ = std::max(10.0f, static_cast<float>(std::atof(args[++i].c_str())));
+        } else if (arg == "--aoa" && i + 1 < args.size()) {
+            headlessHasCustomAoa_ = true;
+            headlessAoa_ = static_cast<float>(std::atof(args[++i].c_str()));
+        } else if (arg == "--speed" && i + 1 < args.size()) {
+            headlessHasCustomSpeed_ = true;
+            headlessSpeed_ = static_cast<float>(std::atof(args[++i].c_str()));
+        } else if (arg == "--cylinder") {
+            headlessCylinder_ = true;
+            if (i + 1 < args.size() && args[i + 1].rfind("--", 0) != 0) {
+                headlessCylDiam_ = std::max(8.0f, static_cast<float>(std::atof(args[++i].c_str())));
+            }
+        } else if (arg == "--validation") {
+            headlessValidation_ = true;
+        } else if (arg == "--turb" && i + 1 < args.size()) {
+            headlessTurbModel_ = std::clamp(std::atoi(args[++i].c_str()), 0, 2);
         }
     }
 
@@ -245,7 +263,34 @@ Application::Application() {
     }
 
     initSyncObjects();
-    applyAirfoil();
+    if (headlessVerify_) {
+        if (headlessHasCustomAoa_) {
+            uiState_.aoaDegrees = headlessAoa_;
+        }
+        if (headlessHasCustomRe_) {
+            simSettings_.reynoldsNumber = headlessRe_;
+        }
+        if (headlessHasCustomSpeed_) {
+            simSettings_.setSpeedMetersPerSecond(headlessSpeed_);
+        }
+        if (headlessValidation_) {
+            simSettings_.validationMode = true;
+        }
+        if (headlessTurbModel_ >= 0) {
+            simSettings_.turbulenceModel = static_cast<TurbulenceModel>(headlessTurbModel_);
+        }
+    }
+    if (headlessVerify_ && headlessCylinder_) {
+        const glm::vec2 center{0.35f * static_cast<float>(gridW), 0.50f * static_cast<float>(gridH)};
+        solver_->queueCylinderGeometry(center, headlessCylDiam_ * 0.5f, true);
+        activeRefLength_ = headlessCylDiam_;
+        simSettings_.refCenterX = center.x;
+        simSettings_.refCenterY = center.y;
+        simSettings_.hasAirfoilBounds = false;
+        blockageRatio_ = headlessCylDiam_ / static_cast<float>(gridH);
+    } else {
+        applyAirfoil();
+    }
     solver_->resetFlow(simSettings_, activeRefLength_, true);
 }
 

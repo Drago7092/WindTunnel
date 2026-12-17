@@ -652,6 +652,86 @@ void runWallModelAndCpCheck(const wt::VulkanContext& ctx) {
     WT_CHECK(minCpUpper < -0.30f);
 }
 
+void runHighTurbulenceOutletCheck(const wt::VulkanContext& ctx, const char* label,
+                                  float D, float speedMps, float re, int totalBatches) {
+    const uint32_t W = 512, H = 256;
+    wt::SdfGrid grid(W, H);
+    grid.setCylinder({0.35f * W, 0.502f * H}, D * 0.5f);
+
+    wt::LbmSolver solver(ctx, W, H);
+    solver.uploadGeometry(grid);
+
+    wt::SimulationSettings settings;
+    settings.validationMode = false;
+    settings.turbulenceModel = wt::TurbulenceModel::Wale;
+    settings.boundaryMode = 0u;
+    settings.setSpeedMetersPerSecond(speedMps);
+    settings.reynoldsNumber = re;
+    settings.substepsPerFrame = 50;
+    settings.refCenterX = 0.35f * W;
+    settings.refCenterY = 0.502f * H;
+    solver.resetFlow(settings, D, true);
+
+    float initialMass = 0.0f;
+    float maxRelMassDrift = 0.0f;
+    const float qDyn = 0.5f * settings.inletUx * settings.inletUx * D;
+    double cdTailSum = 0.0;
+    int cdTailCount = 0;
+
+    for (int b = 0; b < totalBatches; ++b) {
+        VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
+        solver.recordStep(cmd, 0, settings, D);
+        ctx.endSingleTimeCommands(cmd);
+
+        const float totalMass = solver.readTotalMassForFrame(0);
+        if (b == 0 && totalMass > 0.0f) {
+            initialMass = totalMass;
+        } else if (initialMass > 0.0f) {
+            maxRelMassDrift = std::max(maxRelMassDrift, std::abs(totalMass - initialMass) / initialMass);
+        }
+        if (b >= (totalBatches * 3) / 4) {
+            const glm::vec2 f = solver.readForceForFrame(0);
+            cdTailSum += static_cast<double>(f.x / qDyn);
+            ++cdTailCount;
+        }
+    }
+
+    std::vector<float> pops;
+    solver.readbackPopulations(pops);
+    const FlowStats st = analyzePopulations(pops, grid);
+
+    constexpr int cx[9] = {0, 1, 0, -1, 0, 1, -1, -1, 1};
+    const uint32_t n = W * H;
+    float minExitUx = 1e9f;
+    float maxExitRhoDev = 0.0f;
+    for (uint32_t y = 0; y < H; ++y) {
+        const uint32_t idx = y * W + (W - 2u);
+        float r = 0.0f, jx = 0.0f;
+        for (int i = 0; i < 9; ++i) {
+            const float fi = pops[static_cast<size_t>(i) * n + idx];
+            r += fi;
+            jx += static_cast<float>(cx[i]) * fi;
+        }
+        const float ux = jx / std::max(r, 1e-4f);
+        minExitUx = std::min(minExitUx, ux);
+        maxExitRhoDev = std::max(maxExitRhoDev, std::abs(r - 1.0f));
+    }
+    const double cdMeanTail = cdTailSum / std::max(cdTailCount, 1);
+
+    std::cout << "\n=== Case: " << label << " ===\n"
+              << "  NaNs=" << st.nanCount
+              << " maxMassDrift=" << maxRelMassDrift
+              << " meanCD_tail=" << cdMeanTail
+              << " minExitUx=" << minExitUx
+              << " maxExit|rho-1|=" << maxExitRhoDev << "\n";
+
+    WT_CHECK(st.nanCount == 0);
+    WT_CHECK(maxRelMassDrift < 0.005f);
+    WT_CHECK(cdMeanTail > 0.4);
+    WT_CHECK(minExitUx > 0.0f);
+    WT_CHECK(maxExitRhoDev < 0.03f);
+}
+
 } // namespace
 
 int main() {
@@ -671,6 +751,10 @@ int main() {
         runGpuSdfParityCheck(ctx);
         runAaStepParityCheck(ctx);
         runWallModelAndCpCheck(ctx);
+        runHighTurbulenceOutletCheck(ctx, "High-Turbulence Outlet Check (Cyl D=40 Re=50k, 20k steps)",
+                                     40.0f, 150.0f, 50000.0f, 400);
+        runHighTurbulenceOutletCheck(ctx, "High-Blockage Outlet Check (Cyl D=70 Re=200k 200m/s, 30k steps)",
+                                     70.0f, 200.0f, 200000.0f, 600);
         runCase(ctx, "Baseline NACA 2412", "2412", 6.0f, 0.050f, 2000.0f, 250, 20);
         runCase(ctx, "Default NACA 2412 AoA=5 Re=2000", "2412", 5.0f, 0.03639f, 2000.0f, 150, 30);
         runCase(ctx, "Symmetric NACA 0012", "0012", 0.0f, 0.050f, 2000.0f, 200, 20);

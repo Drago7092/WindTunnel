@@ -107,25 +107,105 @@ void bcPreCollision(
         }
     }
 
-    // 3. Right Boundary (x == Nx - 1): Pressure-anchored Lou et al. (2013) convective outflow
+    // 3. Right Boundary (x == Nx - 1)
     if (x == Nx - 1 && Nx >= 2) {
         vec4 fPrev = outletIn[uint(y)];
         vec4 leftData = outletIn[pc.height + uint(y)];
         float lambda = leftData.w;
         float invOnePlusL = 1.0 / (1.0 + lambda);
-        f[3] = (fPrev.x + lambda * leftData.x) * invOnePlusL;
-        f[6] = (fPrev.y + lambda * leftData.y) * invOnePlusL;
-        f[7] = (fPrev.z + lambda * leftData.z) * invOnePlusL;
 
-        // Weak non-reflecting static pressure anchor (p_ref = rho0 = 1.0) applied
-        // isotropically across W[i] in WindTunnel mode (boundaryMode == 0u) so
-        // mass drift is suppressed with zero momentum drag and ChannelPoiseuille dp is unaffected.
-        if (pc.boundaryMode == 0u) {
+        if (pc.validationMode == 0u && pc.boundaryMode == 0u) {
+            // Interactive WindTunnel Mode: Regularized LODI Characteristic Non-Reflecting Outflow
+            // Combines outgoing convective transverse velocity with an exact 1D Riemann invariant
+            // (R_- = (rho_b - 1) - sqrt(3)*(ux_b - u0) = -sigma * (rho_prev - 1)) so both
+            // acoustic waves (c_s) and fast vortices exit smoothly with near-zero reflection.
+            float fConv3 = (fPrev.x + lambda * leftData.x) * invOnePlusL;
+            float fConv6 = (fPrev.y + lambda * leftData.y) * invOnePlusL;
+            float fConv7 = (fPrev.z + lambda * leftData.z) * invOnePlusL;
+
+            float fTmp[9];
+            fTmp[0] = f[0]; fTmp[1] = f[1]; fTmp[2] = f[2];
+            fTmp[3] = fConv3; fTmp[4] = f[4]; fTmp[5] = f[5];
+            fTmp[6] = fConv6; fTmp[7] = fConv7; fTmp[8] = f[8];
+            float rhoConv;
+            vec2 uConv;
+            computeMacroscopic(fTmp, rhoConv, uConv);
+
+            float uyB = (y == 0 || y == Ny - 1) ? 0.0 : clamp(uConv.y, -0.25, 0.25);
+            float S0 = f[0] + f[2] + f[4];
+            float SPlus = f[1] + f[5] + f[8];
+            float S = S0 + 2.0 * SPlus;
+
+            const float invSqrt3 = 0.57735027;
+            float rhoPrev = (fPrev.w > 0.1) ? fPrev.w : rhoConv;
+            float rAnchor = 0.06 * (rhoPrev - 1.0);
+
+            float a = invSqrt3;
+            float b = 1.0 + pc.inletUx + (rAnchor - 1.0) * invSqrt3;
+            float c = -S;
+            float disc = max(b * b - 4.0 * a * c, 0.0);
+            float rhoB = clamp((-b + sqrt(disc)) / (2.0 * a), 0.70, 1.30);
+            float uxB = clamp(pc.inletUx + (rhoB - 1.0 + rAnchor) * invSqrt3,
+                              0.15 * pc.inletUx, 0.40);
+
+            float feqB[9];
+            computeEquilibrium(rhoB, vec2(uxB, uyB), feqB);
+
+            float fneq[9];
+            fneq[0] = f[0] - feqB[0];
+            fneq[1] = f[1] - feqB[1];
+            fneq[2] = f[2] - feqB[2];
+            fneq[4] = f[4] - feqB[4];
+            fneq[5] = f[5] - feqB[5];
+            fneq[8] = f[8] - feqB[8];
+            fneq[3] = fneq[1];
+            fneq[7] = fneq[5];
+            fneq[6] = fneq[8];
+
+            // Dynamic Lou-LODI blend: stays pure Lou (0.0) in gentle steady wakes, and
+            // smoothly activates 100% LODI characteristic non-reflecting outflow when strong
+            // turbulent pressure or velocity waves reach the exit plane.
+            float waveMag = abs(rhoB - 1.0) / max(pc.inletUx * pc.inletUx, 1e-4)
+                          + length(vec2(uxB - pc.inletUx, uyB)) / max(pc.inletUx, 1e-3);
+            float lodiWeight = smoothstep(0.42, 0.90, waveMag);
+
+            float pxx = 0.0;
+            float pyy = 0.0;
+            float pxy = 0.0;
+            for (int ii = 0; ii < 9; ++ii) {
+                pxx += float(C[ii].x * C[ii].x) * fneq[ii];
+                pyy += float(C[ii].y * C[ii].y) * fneq[ii];
+                pxy += float(C[ii].x * C[ii].y) * fneq[ii];
+            }
+            float fLodi[9];
+            for (int ii = 0; ii < 9; ++ii) {
+                float qxx = float(C[ii].x * C[ii].x) - (1.0 / 3.0);
+                float qyy = float(C[ii].y * C[ii].y) - (1.0 / 3.0);
+                float qxy = float(C[ii].x * C[ii].y);
+                fLodi[ii] = feqB[ii] + 4.5 * W[ii] * (qxx * pxx + qyy * pyy + 2.0 * qxy * pxy);
+            }
+            f[3] = mix(fConv3, fLodi[3], lodiWeight);
+            f[6] = mix(fConv6, fLodi[6], lodiWeight);
+            f[7] = mix(fConv7, fLodi[7], lodiWeight);
+
             float rhoOut = f[0] + f[1] + f[2] + f[3] + f[4] + f[5] + f[6] + f[7] + f[8];
-            const float sigmaOut = 0.001;
+            float sigmaOut = 0.001 * (1.0 - 0.5 * lodiWeight);
             float dRho = sigmaOut * (1.0 - rhoOut);
             for (int ii = 0; ii < 9; ++ii) {
                 f[ii] += W[ii] * dRho;
+            }
+        } else {
+            // Validation / Channel Mode: Exact Lou et al. (2013) convective outflow + weak static pressure anchor
+            f[3] = (fPrev.x + lambda * leftData.x) * invOnePlusL;
+            f[6] = (fPrev.y + lambda * leftData.y) * invOnePlusL;
+            f[7] = (fPrev.z + lambda * leftData.z) * invOnePlusL;
+
+            if (pc.boundaryMode == 0u) {
+                float rhoOut = f[0] + f[1] + f[2] + f[3] + f[4] + f[5] + f[6] + f[7] + f[8];
+                float dRho = 0.001 * (1.0 - rhoOut);
+                for (int ii = 0; ii < 9; ++ii) {
+                    f[ii] += W[ii] * dRho;
+                }
             }
         }
     }
@@ -249,14 +329,15 @@ void bcPostCollision(
                 fBuf[3u * cellCount + idx] = f[3];
                 fBuf[6u * cellCount + idx] = f[6];
                 fBuf[7u * cellCount + idx] = f[7];
-                outletOut[uint(y)] = vec4(f[3], f[6], f[7], 0.0);
+                float rhoExit = f[0] + f[1] + f[2] + f[3] + f[4] + f[5] + f[6] + f[7] + f[8];
+                outletOut[uint(y)] = vec4(f[3], f[6], f[7], rhoExit);
             } else if (x == Nx - 2) {
-                float rhoL;
-                vec2 uL;
-                computeMacroscopic(fStar, rhoL, uL);
-                float lambda = (pc.boundaryMode == 2u)
-                    ? clamp((2.0 / 3.0) * pc.inletUx, 0.005, 0.30)
-                    : clamp(max(uL.x, pc.inletUx), 0.01, 0.35);
+                float lambda = pc.inletUx;
+                if (pc.boundaryMode == 2u) {
+                    lambda = clamp((2.0 / 3.0) * pc.inletUx, 0.005, 0.30);
+                } else {
+                    lambda = clamp(pc.inletUx, 0.01, 0.35);
+                }
                 outletOut[pc.height + uint(y)] = vec4(fStar[3], fStar[6], fStar[7], lambda);
             }
         }

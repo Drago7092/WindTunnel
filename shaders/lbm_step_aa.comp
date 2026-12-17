@@ -214,15 +214,21 @@ void main() {
         bcPreCollision(x, y, idx, cellCount, f, localForce, localTorque);
     }
 
-    // 4. Macroscopic moments + Interactive limiter (disabled in Validation Mode)
+    // 4. Macroscopic moments (keep exact consistency with f[9] for Cumulant central moments)
     float rho;
     vec2 u;
     computeMacroscopic(f, rho, u);
 
     if (kValidationMode == 0u) {
         float speed = length(u);
-        if (speed > 0.45) {
-            u *= (0.45 / speed);
+        if (speed > 0.42) {
+            vec2 uCap = u * (0.42 / speed);
+            float feqCap[9];
+            computeEquilibrium(rho, uCap, feqCap);
+            for (int i = 0; i < 9; ++i) {
+                f[i] = mix(f[i], feqCap[i], 0.5);
+            }
+            computeMacroscopic(f, rho, u);
         }
     }
 
@@ -261,23 +267,31 @@ void main() {
         }
     }
 
-    float tauEff = 0.5 + 3.0 * (nu0 + nuT);
-    float omegaNu = 1.0 / max(tauEff, 0.50002);
+    // 6. Two-stage outer acoustic & turbulent absorbing buffer (strictly disabled in Validation Mode):
+    //    Stage A (viscLen = clamp(W/10, 36, 96)): momentum-conserving C2 quintic viscous + bulk ramp
+    //    Stage B (endLen  = clamp(W/22, 18, 48)): gentle symmetric velocity equilibration near exit
+    float spongeVisc = 0.0;
+    float spongeOut = 0.0;
+    float spongeWall = 0.0;
+    float nuSponge = 0.0;
     float omegaBulk = pc.sBulk;
-    float omega3 = 1.0;
-    float omega4 = 1.0;
-
-    // 6. Outer acoustic sponges (strictly disabled in Validation Mode)
     if (kValidationMode == 0u && pc.boundaryMode == 0u) {
         uint ux = uint(x);
         uint uy = uint(y);
 
-        float spongeOut = 0.0;
-        if (pc.width > 64u && ux >= pc.width - 20u) {
-            float t = float(ux - (pc.width - 20u)) / 20.0;
-            spongeOut = t * t * (3.0 - 2.0 * t);
+        uint viscLen = clamp(pc.width / 20u, 20u, 96u);
+        if (pc.width > viscLen + 32u && ux >= pc.width - viscLen) {
+            float tv = float(ux - (pc.width - viscLen)) / float(viscLen);
+            spongeVisc = tv * tv * tv * (10.0 + tv * (-15.0 + 6.0 * tv));
+            nuSponge = spongeVisc * 0.065;
         }
-        float spongeWall = 0.0;
+
+        uint endLen = clamp(pc.width / 20u, 20u, 48u);
+        if (pc.width > endLen + 32u && ux >= pc.width - endLen) {
+            float te = float(ux - (pc.width - endLen)) / float(endLen);
+            spongeOut = te * te * te * (10.0 + te * (-15.0 + 6.0 * te));
+        }
+
         if (pc.height > 48u) {
             float tBot = (uy < 16u) ? float(16u - uy) / 16.0 : 0.0;
             float tTop = (uy >= pc.height - 16u) ? float(uy - (pc.height - 16u) + 1u) / 16.0 : 0.0;
@@ -289,16 +303,15 @@ void main() {
             spongeWall = max(spongeWall, tx * tx * (3.0 - 2.0 * tx));
         }
 
-        float spongeAcoustic = max(spongeOut, spongeWall);
-        omegaBulk = mix(omegaBulk, 0.65, spongeAcoustic * 0.85);
-        omegaNu   = mix(omegaNu,   1.45, spongeOut * 0.65);
-
-        if (spongeAcoustic > 0.0) {
-            float damp = spongeOut * 0.04 + spongeWall * 0.03;
-            rho = mix(rho, 1.0, damp);
-            u.y = mix(u.y, 0.0, spongeWall * 0.03);
-        }
+        float spongeAcoustic = max(spongeVisc, spongeWall);
+        omegaBulk = mix(omegaBulk, 0.55, spongeAcoustic * 0.85);
+        nuSponge = max(nuSponge, spongeWall * 0.015);
     }
+
+    float tauEff = 0.5 + 3.0 * (nu0 + nuT + nuSponge);
+    float omegaNu = 1.0 / max(tauEff, 0.50002);
+    float omega3 = 1.0;
+    float omega4 = 1.0;
 
     // 7. Collision Operator:
     //    - Validation Mode (kValidationMode != 0): exact Ginzburg TRT-MRT (exact Bouzidi/channel accuracy)
@@ -328,6 +341,35 @@ void main() {
         toPopulations(m, fStar);
     } else {
         collideCumulantD2Q9(f, rho, u, omegaNu, omegaBulk, omega3, omega4, fStar);
+
+        // Post-collision Rayleigh absorbing layer (Interactive WindTunnel mode only):
+        // Stage B gently and isotropically equilibrates both velocity components toward freestream
+        // while preserving local density so LODI outflow handles pressure waves with zero barrier.
+        if (pc.boundaryMode == 0u && (spongeOut > 0.0 || spongeWall > 0.0)) {
+            float wallDist = imageLoad(sdfImg, ivec2(x, y)).r;
+            if (wallDist > 4.0) {
+                if (spongeOut > 0.0) {
+                    float gammaOut = spongeOut * 0.028;
+                    float rhoOut = mix(rho, 1.0, 0.55);
+                    float uxClamped = clamp(u.x, 0.50 * pc.inletUx, 1.35 * pc.inletUx);
+                    vec2 uTargetOut = vec2(mix(u.x, uxClamped, 0.75), 0.0);
+                    float feqOut[9];
+                    computeEquilibrium(rhoOut, uTargetOut, feqOut);
+                    for (int i = 0; i < 9; ++i) {
+                        fStar[i] = mix(fStar[i], feqOut[i], gammaOut);
+                    }
+                }
+                if (spongeWall > 0.0) {
+                    float gammaWall = spongeWall * 0.030;
+                    vec2 uWall = vec2(u.x, 0.0);
+                    float feqWall[9];
+                    computeEquilibrium(1.0, uWall, feqWall);
+                    for (int i = 0; i < 9; ++i) {
+                        fStar[i] = mix(fStar[i], feqWall[i], gammaWall);
+                    }
+                }
+            }
+        }
     }
 
     // Store post-collision velocity for next step's WALE stencil

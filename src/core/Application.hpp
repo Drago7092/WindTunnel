@@ -58,6 +58,16 @@ private:
     bool headlessVerify_ = false;
     std::string headlessOutDir_;
     uint32_t headlessSteps_ = 450;
+    bool headlessHasCustomRe_ = false;
+    float headlessRe_ = 2000.0f;
+    bool headlessHasCustomAoa_ = false;
+    float headlessAoa_ = 5.0f;
+    bool headlessHasCustomSpeed_ = false;
+    float headlessSpeed_ = 50.0f;
+    bool headlessCylinder_ = false;
+    float headlessCylDiam_ = 50.0f;
+    bool headlessValidation_ = false;
+    int headlessTurbModel_ = -1;
 
     std::unique_ptr<VulkanContext> ctx_;
     std::unique_ptr<Swapchain> swapchain_;

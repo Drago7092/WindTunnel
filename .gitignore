@@ -1,5 +1,6 @@
-# Build directories
+# Build directories & staged release archives
 build/
+dist/
 out/
 cmake-build-*/
 _deps/

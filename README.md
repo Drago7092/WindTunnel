@@ -19,14 +19,30 @@ Real-time 2D GPU aerodynamics wind tunnel simulator written in **C++20** and **V
   - Live numerical readouts and scrolling **ImPlot** charts for $C_L$, $C_D$, $C_M$, $L/D$, Strouhal $St$, blockage ratio, chordwise $C_p(x/c)$ (with toggleable aerodynamic $-C_p$ axis), $\text{Re}$, $\text{Ma}$, GPU `ms/substep`, `MLUPS`, `FPS`, and mass-conservation drift.
   - Selectable lattice presets: `512×256`, `1024×512` (default), `1536×768`, `1920×1080`.
 
-## Prerequisites
+## Download & Run (No Compiling Required)
+
+Prebuilt standalone binaries are published on the [**GitHub Releases**](https://github.com/Drago7092/WindTunnel/releases/latest) page:
+
+1. Download **`WindTunnel-v1.0.0-win64.zip`** (Windows x64) or **`WindTunnel-v1.0.0-linux-x64.tar.gz`** (Linux x64).
+2. Extract the archive anywhere on your computer (keep `WindTunnel.exe` / `WindTunnel` alongside its `shaders/` folder).
+3. Double-click **`WindTunnel.exe`** (or run `./WindTunnel` on Linux).
+
+> **Requirements:** Only a **Vulkan 1.3+ capable GPU and up-to-date graphics driver** (NVIDIA, AMD, or Intel). You do **not** need CMake, a C++ compiler, the Vulkan SDK, or the MSVC C++ Redistributable.
+>
+> **Tips:** Drag-and-drop any Selig/Lednicer `.dat` airfoil file directly onto the simulator window to load it, or run headless frame capture via `WindTunnel.exe --headless-verify out_frames --steps 450`.
+
+## Build from Source (Optional)
+
+If you want to compile WindTunnel yourself or run the C++ verification/CFD benchmark suites:
+
+### Prerequisites
 
 - **C++20 compiler** (MSVC 2022, Clang 15+, or GCC 12+)
 - **CMake 3.24+**
 - **Vulkan SDK 1.3+** (providing Vulkan headers, loader, and `glslc`)
 - Internet access on initial CMake configure (for `FetchContent`: GLFW 3.4, GLM 1.0.1, Dear ImGui v1.90.9, ImPlot v0.16)
 
-## Build & Run
+### Build & Run
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -56,6 +72,14 @@ Run the simulator:
 
 # Single-config generators (Ninja / Make)
 ./build/WindTunnel
+```
+
+*(Optional)* Build a standalone portable Windows package locally with a statically linked C/C++ runtime:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DWINDTUNNEL_STATIC_RUNTIME=ON
+cmake --build build --config Release
+cmake --install build --config Release --prefix dist/WindTunnel-win64
 ```
 
 ## Architecture

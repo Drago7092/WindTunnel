@@ -6,10 +6,23 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <set>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <limits.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace wt {
 
@@ -590,12 +603,56 @@ VkShaderModule VulkanContext::createShaderModule(const std::filesystem::path& sp
     return shaderModule;
 }
 
+namespace {
+
+std::filesystem::path getExecutableDir() {
+#ifdef _WIN32
+    std::wstring buffer(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buffer.size()) {
+            buffer.resize(len);
+            return std::filesystem::path(buffer).parent_path();
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+#elif defined(__linux__)
+    std::array<char, PATH_MAX> buffer{};
+    const ssize_t len = readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
+    if (len > 0) {
+        return std::filesystem::path(std::string(buffer.data(), static_cast<size_t>(len))).parent_path();
+    }
+    return {};
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size > 0) {
+        std::string buffer(size, '\0');
+        if (_NSGetExecutablePath(buffer.data(), &size) == 0) {
+            return std::filesystem::weakly_canonical(std::filesystem::path(buffer.c_str())).parent_path();
+        }
+    }
+    return {};
+#else
+    return {};
+#endif
+}
+
+} // namespace
+
 std::filesystem::path VulkanContext::resolveShaderPath(const std::string& shaderName) {
     const std::string spvName = shaderName + ".spv";
-    std::vector<std::filesystem::path> candidates = {
-        std::filesystem::current_path() / "shaders" / spvName,
-        std::filesystem::current_path() / spvName,
-    };
+    std::vector<std::filesystem::path> candidates;
+    const std::filesystem::path exeDir = getExecutableDir();
+    if (!exeDir.empty()) {
+        candidates.emplace_back(exeDir / "shaders" / spvName);
+        candidates.emplace_back(exeDir / spvName);
+    }
+    candidates.emplace_back(std::filesystem::current_path() / "shaders" / spvName);
+    candidates.emplace_back(std::filesystem::current_path() / spvName);
 #ifdef WINDTUNNEL_SHADER_DIR
     candidates.emplace_back(std::filesystem::path(WINDTUNNEL_SHADER_DIR) / spvName);
 #endif

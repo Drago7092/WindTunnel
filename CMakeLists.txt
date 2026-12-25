@@ -6,6 +6,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(WINDTUNNEL_BUILD_TESTS "Build C++20 unit tests" ON)
+option(WINDTUNNEL_STATIC_RUNTIME "Statically link the MSVC C/C++ runtime for standalone releases" OFF)
+
+if(MSVC AND WINDTUNNEL_STATIC_RUNTIME)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    set(USE_MSVC_RUNTIME_LIBRARY_DLL OFF CACHE BOOL "" FORCE)
+endif()
 
 find_package(Vulkan REQUIRED)
 
@@ -24,6 +30,7 @@ include(FetchContent)
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     glfw
     GIT_REPOSITORY https://github.com/glfw/glfw.git
@@ -171,6 +178,27 @@ add_custom_command(TARGET WindTunnel POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${SHADER_OUTPUT_DIR}" "$<TARGET_FILE_DIR:WindTunnel>/shaders"
     COMMENT "Copying compiled SPIR-V shaders beside executable"
 )
+
+# Standalone install & CPack archive rules
+install(TARGETS WindTunnel RUNTIME DESTINATION .)
+install(FILES ${COMPILED_SHADERS} DESTINATION shaders)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+    "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+    DESTINATION .
+)
+
+set(CPACK_PACKAGE_NAME "WindTunnel")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+if(WIN32)
+    set(CPACK_GENERATOR "ZIP")
+    set(CPACK_PACKAGE_FILE_NAME "WindTunnel-v${PROJECT_VERSION}-win64")
+else()
+    set(CPACK_GENERATOR "TGZ")
+    set(CPACK_PACKAGE_FILE_NAME "WindTunnel-v${PROJECT_VERSION}-linux-x64")
+endif()
+include(CPack)
 
 if(WINDTUNNEL_BUILD_TESTS)
     enable_testing()

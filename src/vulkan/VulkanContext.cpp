@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <set>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -583,6 +584,26 @@ void VulkanContext::endSingleTimeCommands(VkCommandBuffer cmd) const {
     vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
 }
 
+namespace shaders {
+struct EmbeddedShader {
+    const char* name;
+    const uint32_t* data;
+    size_t sizeBytes;
+};
+const EmbeddedShader* find(std::string_view name);
+} // namespace shaders
+
+VkShaderModule VulkanContext::createShaderModule(const uint32_t* code, size_t sizeBytes) const {
+    VkShaderModuleCreateInfo createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    createInfo.codeSize = sizeBytes;
+    createInfo.pCode = code;
+
+    VkShaderModule shaderModule = VK_NULL_HANDLE;
+    WT_VK_CHECK(vkCreateShaderModule(device_, &createInfo, nullptr, &shaderModule));
+    return shaderModule;
+}
+
 VkShaderModule VulkanContext::createShaderModule(const std::filesystem::path& spvPath) const {
     std::ifstream file(spvPath, std::ios::ate | std::ios::binary);
     if (!file.is_open()) {
@@ -592,15 +613,14 @@ VkShaderModule VulkanContext::createShaderModule(const std::filesystem::path& sp
     std::vector<uint32_t> code(fileSize / sizeof(uint32_t));
     file.seekg(0);
     file.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(fileSize));
+    return createShaderModule(code.data(), fileSize);
+}
 
-    VkShaderModuleCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = fileSize;
-    createInfo.pCode = code.data();
-
-    VkShaderModule shaderModule = VK_NULL_HANDLE;
-    WT_VK_CHECK(vkCreateShaderModule(device_, &createInfo, nullptr, &shaderModule));
-    return shaderModule;
+VkShaderModule VulkanContext::loadShaderModule(const std::string& shaderName) const {
+    if (const shaders::EmbeddedShader* embedded = shaders::find(shaderName)) {
+        return createShaderModule(embedded->data, embedded->sizeBytes);
+    }
+    return createShaderModule(resolveShaderPath(shaderName));
 }
 
 namespace {

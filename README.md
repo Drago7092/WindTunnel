@@ -23,13 +23,12 @@ Real-time 2D GPU aerodynamics wind tunnel simulator written in **C++20** and **V
 
 Prebuilt standalone binaries are published on the [**GitHub Releases**](https://github.com/Drago7092/WindTunnel/releases/latest) page:
 
-1. Download **`WindTunnel-v1.0.0-win64.zip`** (Windows x64) or **`WindTunnel-v1.0.0-linux-x64.tar.gz`** (Linux x64).
-2. Extract the archive anywhere on your computer (keep `WindTunnel.exe` / `WindTunnel` alongside its `shaders/` folder).
-3. Double-click **`WindTunnel.exe`** (or run `./WindTunnel` on Linux).
+- **Windows x64:** Download **`WindTunnel-v1.0.1-win64.exe`** and double-click it — **single standalone executable**, no extraction or `shaders/` folder needed.
+- **Linux x64:** Download **`WindTunnel-v1.0.1-linux-x64.tar.gz`**, extract, and run `./WindTunnel`.
 
 > **Requirements:** Only a **Vulkan 1.3+ capable GPU and up-to-date graphics driver** (NVIDIA, AMD, or Intel). You do **not** need CMake, a C++ compiler, the Vulkan SDK, or the MSVC C++ Redistributable.
 >
-> **Tips:** Drag-and-drop any Selig/Lednicer `.dat` airfoil file directly onto the simulator window to load it, or run headless frame capture via `WindTunnel.exe --headless-verify out_frames --steps 450`.
+> **Tips:** On Windows, because the executable is unsigned, SmartScreen may show an *"Unknown publisher"* prompt — click **More info → Run anyway**. Drag-and-drop any Selig/Lednicer `.dat` airfoil file directly onto the window to load it, or run headless frame capture via `WindTunnel-v1.0.1-win64.exe --headless-verify out_frames --steps 450`.
 
 ## Build from Source (Optional)
 

@@ -85,6 +85,8 @@ public:
     void endSingleTimeCommands(VkCommandBuffer cmd) const;
 
     VkShaderModule createShaderModule(const std::filesystem::path& spvPath) const;
+    VkShaderModule createShaderModule(const uint32_t* code, size_t sizeBytes) const;
+    VkShaderModule loadShaderModule(const std::string& shaderName) const;
     static std::filesystem::path resolveShaderPath(const std::string& shaderName);
 
     void waitIdle() const;

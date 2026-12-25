@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WindTunnel VERSION 1.0.0 LANGUAGES CXX)
+project(WindTunnel VERSION 1.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -139,6 +139,20 @@ endforeach()
 
 add_custom_target(WindTunnelShaders DEPENDS ${COMPILED_SHADERS})
 
+# Embed compiled SPIR-V shaders directly into the executable for single-file portability
+set(EMBEDDED_SHADERS_CPP "${CMAKE_BINARY_DIR}/generated/EmbeddedShaders.cpp")
+string(REPLACE ";" "|" COMPILED_SHADERS_PIPE "${COMPILED_SHADERS}")
+add_custom_command(
+    OUTPUT "${EMBEDDED_SHADERS_CPP}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DOUTPUT_CPP=${EMBEDDED_SHADERS_CPP}"
+        "-DSPV_FILES_PIPE=${COMPILED_SHADERS_PIPE}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedShaders.cmake"
+    DEPENDS ${COMPILED_SHADERS} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedShaders.cmake"
+    COMMENT "Embedding compiled SPIR-V shaders into C++ source"
+    VERBATIM
+)
+
 # Main application executable
 set(WINDTUNNEL_APP_SOURCES
     src/main.cpp
@@ -148,6 +162,7 @@ set(WINDTUNNEL_APP_SOURCES
     src/sim/LbmSolver.cpp
     src/render/TunnelRenderer.cpp
     src/ui/OverlayUI.cpp
+    "${EMBEDDED_SHADERS_CPP}"
 )
 if(WIN32)
     list(APPEND WINDTUNNEL_APP_SOURCES src/windows/WindTunnel.rc)
@@ -186,14 +201,8 @@ add_custom_command(TARGET WindTunnel POST_BUILD
     COMMENT "Copying compiled SPIR-V shaders beside executable"
 )
 
-# Standalone install & CPack archive rules
+# Standalone install & CPack archive rules (single self-contained executable)
 install(TARGETS WindTunnel RUNTIME DESTINATION .)
-install(FILES ${COMPILED_SHADERS} DESTINATION shaders)
-install(FILES
-    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
-    "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
-    DESTINATION .
-)
 
 set(CPACK_PACKAGE_NAME "WindTunnel")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
@@ -221,6 +230,7 @@ if(WINDTUNNEL_BUILD_TESTS)
         tests/test_lbm_gpu.cpp
         src/vulkan/VulkanContext.cpp
         src/sim/LbmSolver.cpp
+        "${EMBEDDED_SHADERS_CPP}"
     )
     add_dependencies(test_lbm_gpu WindTunnelShaders)
     target_include_directories(test_lbm_gpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -237,6 +247,7 @@ if(WINDTUNNEL_BUILD_TESTS)
             tests/benchmarks/test_cfd_benchmarks.cpp
             src/vulkan/VulkanContext.cpp
             src/sim/LbmSolver.cpp
+            "${EMBEDDED_SHADERS_CPP}"
         )
         add_dependencies(test_cfd_benchmarks WindTunnelShaders)
         target_include_directories(test_cfd_benchmarks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

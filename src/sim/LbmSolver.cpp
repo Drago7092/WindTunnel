@@ -107,7 +107,7 @@ LbmSolver::ComputePass LbmSolver::createComputePass(
     pipeLayoutInfo.pPushConstantRanges = pushConstantSize > 0 ? &pcRange : nullptr;
     WT_VK_CHECK(vkCreatePipelineLayout(ctx_.device(), &pipeLayoutInfo, nullptr, &pass.pipelineLayout));
 
-    VkShaderModule module = ctx_.createShaderModule(VulkanContext::resolveShaderPath(shaderName));
+    VkShaderModule module = ctx_.loadShaderModule(shaderName);
 
     VkPipelineShaderStageCreateInfo stageInfo{};
     stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -178,7 +178,7 @@ void LbmSolver::createPipelines() {
             vkDestroyPipeline(ctx_.device(), stepAaPass_.pipeline, nullptr);
             stepAaPass_.pipeline = VK_NULL_HANDLE;
         }
-        VkShaderModule stepModule = ctx_.createShaderModule(VulkanContext::resolveShaderPath("lbm_step_aa.comp"));
+        VkShaderModule stepModule = ctx_.loadShaderModule("lbm_step_aa.comp");
         struct SpecData {
             uint32_t validationMode;
             uint32_t turbulenceModel;

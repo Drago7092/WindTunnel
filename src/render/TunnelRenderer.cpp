@@ -79,8 +79,8 @@ TunnelRenderer::~TunnelRenderer() {
 }
 
 VkPipeline TunnelRenderer::createGraphicsPipeline(VkRenderPass renderPass) {
-    VkShaderModule vertModule = ctx_.createShaderModule(VulkanContext::resolveShaderPath("tunnel.vert"));
-    VkShaderModule fragModule = ctx_.createShaderModule(VulkanContext::resolveShaderPath("tunnel.frag"));
+    VkShaderModule vertModule = ctx_.loadShaderModule("tunnel.vert");
+    VkShaderModule fragModule = ctx_.loadShaderModule("tunnel.frag");
 
     std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;

@@ -46,7 +46,7 @@ jobs:
         run: cmake --build build --config Release --parallel
 
       - name: Run CPU Unit Tests
-        run: ctest --test-dir build -C Release -LE "benchmark|LbmGpuStabilityTests" --output-on-failure
+        run: ctest --test-dir build -C Release -LE benchmark -E LbmGpuStabilityTests --output-on-failure
 
       - name: Stage & Package Archive
         shell: pwsh
@@ -89,7 +89,7 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Run CPU Unit Tests
-        run: ctest --test-dir build -LE "benchmark|LbmGpuStabilityTests" --output-on-failure
+        run: ctest --test-dir build -LE benchmark -E LbmGpuStabilityTests --output-on-failure
 
       - name: Stage & Package Archive
         run: |

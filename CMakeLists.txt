@@ -81,6 +81,9 @@ target_link_libraries(imgui_implot PUBLIC
     glfw
     Vulkan::Vulkan
 )
+target_compile_definitions(imgui_implot PRIVATE
+    GLFW_INCLUDE_NONE
+)
 if(MSVC)
     target_compile_options(imgui_implot PRIVATE /W0)
 endif()

@@ -137,7 +137,7 @@ endforeach()
 add_custom_target(WindTunnelShaders DEPENDS ${COMPILED_SHADERS})
 
 # Main application executable
-add_executable(WindTunnel
+set(WINDTUNNEL_APP_SOURCES
     src/main.cpp
     src/core/Application.cpp
     src/vulkan/VulkanContext.cpp
@@ -146,6 +146,10 @@ add_executable(WindTunnel
     src/render/TunnelRenderer.cpp
     src/ui/OverlayUI.cpp
 )
+if(WIN32)
+    list(APPEND WINDTUNNEL_APP_SOURCES src/windows/WindTunnel.rc)
+endif()
+add_executable(WindTunnel ${WINDTUNNEL_APP_SOURCES})
 add_dependencies(WindTunnel WindTunnelShaders)
 
 target_include_directories(WindTunnel PRIVATE
